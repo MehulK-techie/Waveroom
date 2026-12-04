@@ -1,0 +1,20 @@
+{
+  "name": "waveroom",
+  "version": "6.0.0",
+  "description": "Multipurpose local & remote watch party, lossless audio streamer, video call room, collaborative queue, and headset media controller.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "firewall:win": "powershell -ExecutionPolicy Bypass -File scripts/setup-firewall.ps1"
+  },
+  "dependencies": {
+    "express": "4.21.2",
+    "qrcode": "1.5.4",
+    "selfsigned": "2.4.1",
+    "ws": "8.18.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

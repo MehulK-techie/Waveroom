@@ -1,0 +1,8 @@
+services:
+  waveroom:
+    build: .
+    container_name: waveroom
+    ports:
+      - "3443:3443"
+      - "3000:3000"
+    restart: unless-stopped
