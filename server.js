@@ -139,6 +139,20 @@ app.use('/media', express.static(UPLOADS_ROOT));
 
 const rooms = new Map();
 
+// Sprint 8D: a refreshing or briefly-offline host gets HOST_GRACE ms to come back (with the
+// secret hostKey handed out at create-room) before the room is torn down for everyone.
+const HOST_GRACE = Number(process.env.HOST_GRACE) || 15000;
+// WebSocket heartbeat: a socket that misses a pong between two pings is cut (< 2 × PING_EVERY).
+const PING_EVERY = Number(process.env.PING_EVERY) || 4000;
+
+function destroyRoom(room, message) {
+  if (room.hostGraceTimer) { clearTimeout(room.hostGraceTimer); room.hostGraceTimer = null; }
+  broadcastToRoom(room, { type: 'host-left', message });
+  const roomDir = path.join(UPLOADS_ROOT, room.code);
+  try { fs.rmSync(roomDir, { recursive: true, force: true }); } catch {}
+  rooms.delete(room.code);
+}
+
 app.get('/api/rooms', (_req, res) => {
   const list = [];
   for (const room of rooms.values()) {
@@ -378,8 +392,12 @@ function attachSocketHandlers(wssInstance) {
     let selfPeer = null;
 
     sendJSON(ws, { type: 'welcome', peerId, platform: mediaBridge.PLATFORM });
+    ws.waveAlive = true;
+    ws.on('pong', () => { ws.waveAlive = true; });
+    ws.on('error', () => { try { ws.terminate(); } catch {} });
 
     ws.on('message', async (data, isBinary) => {
+      ws.waveAlive = true;
       if (isBinary) {
         if (!activeRoom || !selfPeer || data.length < 4) return;
         const packetType = data.readUInt16LE(0);
@@ -405,8 +423,44 @@ function attachSocketHandlers(wssInstance) {
       try { msg = JSON.parse(data.toString()); } catch { return; }
 
       switch (msg.type) {
+        case 'leave': {
+          // Deliberate leave (Leave button / tab closed): no grace period for the host.
+          if (activeRoom && selfPeer && selfPeer.isHost) destroyRoom(activeRoom, 'Host ended the session.');
+          activeRoom = null;
+          selfPeer = null;
+          try { ws.close(1000, 'left'); } catch {}
+          return;
+        }
         case 'create-room': {
           const requested = (msg.roomCode || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+          const existing = requested ? rooms.get(requested) : null;
+          if (existing && typeof msg.resumeKey === 'string' && msg.resumeKey.length === 32 &&
+              existing.hostKey && crypto.timingSafeEqual(Buffer.from(msg.resumeKey), Buffer.from(existing.hostKey))) {
+            // The host is back (refresh / network blip): re-attach to the same room.
+            if (existing.hostGraceTimer) { clearTimeout(existing.hostGraceTimer); existing.hostGraceTimer = null; }
+            const old = existing.peers.get(existing.hostId);
+            if (old && old.ws !== ws) { try { old.ws.terminate(); } catch {} }
+            existing.peers.delete(existing.hostId);
+            if (existing.presenterId === existing.hostId) {
+              existing.presenterId = peerId;
+              if (existing.streamMode === 'screen' || existing.streamMode === 'file' || existing.streamMode === 'pcm') {
+                existing.streamMode = 'idle';
+                existing.pcmActive = false;
+                broadcastToRoom(existing, { type: 'stream-stopped' });
+              }
+            }
+            existing.hostId = peerId;
+            selfPeer = {
+              id: peerId, name: (msg.name || (old && old.name) || 'Host').slice(0, 24), isHost: true, isDj: true,
+              camOn: false, micOn: false, handRaised: false, pingMs: 0, pocketMode: false, lipSyncMs: 0, ws
+            };
+            existing.peers.set(peerId, selfPeer);
+            activeRoom = existing;
+            sendJSON(ws, { type: 'room-created', roomCode: existing.code, peerId, hostKey: existing.hostKey, resumed: true });
+            broadcastToRoom(existing, { type: 'toast', text: 'Host reconnected' }, peerId);
+            broadcastRoomState(existing);
+            break;
+          }
           const code = (requested && !rooms.has(requested)) ? requested : makeRoomCode();
           const hostName = (msg.name || 'Host').slice(0, 24);
           const roomTitle = (msg.roomTitle || `${hostName}'s Room`).slice(0, 36);
@@ -415,6 +469,8 @@ function attachSocketHandlers(wssInstance) {
             code,
             roomTitle,
             hostId: peerId,
+            hostKey: crypto.randomBytes(16).toString('hex'),
+            hostGraceTimer: null,
             presenterId: peerId,
             createdAt: Date.now(),
             allowAllDj: false,
@@ -446,7 +502,7 @@ function attachSocketHandlers(wssInstance) {
           rooms.set(code, room);
           activeRoom = room;
 
-          sendJSON(ws, { type: 'room-created', roomCode: code, peerId });
+          sendJSON(ws, { type: 'room-created', roomCode: code, peerId, hostKey: room.hostKey });
           broadcastRoomState(room);
           break;
         }
@@ -857,12 +913,23 @@ function attachSocketHandlers(wssInstance) {
 
     ws.on('close', () => {
       if (!activeRoom || !selfPeer) return;
+      if (selfPeer.isHost && activeRoom.hostId !== peerId) return; // superseded by a resumed host
       activeRoom.peers.delete(peerId);
       if (selfPeer.isHost) {
-        broadcastToRoom(activeRoom, { type: 'host-left', message: 'Host ended the session.' });
-        const roomDir = path.join(UPLOADS_ROOT, activeRoom.code);
-        try { fs.rmSync(roomDir, { recursive: true, force: true }); } catch {}
-        rooms.delete(activeRoom.code);
+        // Give the host a short grace period to come back (refresh, Wi-Fi blip) before ending the room.
+        const room = activeRoom;
+        if (room.presenterId === peerId && room.streamMode !== 'idle' && !['youtube', 'cloud-media'].includes(room.streamMode)) {
+          room.streamMode = 'idle';
+          room.pcmActive = false;
+          broadcastToRoom(room, { type: 'stream-stopped' });
+        }
+        broadcastToRoom(room, { type: 'toast', text: 'Host disconnected — waiting for them to come back…' });
+        broadcastRoomState(room);
+        if (room.hostGraceTimer) clearTimeout(room.hostGraceTimer);
+        room.hostGraceTimer = setTimeout(() => {
+          room.hostGraceTimer = null;
+          if (rooms.get(room.code) === room && !room.peers.has(room.hostId)) destroyRoom(room, 'Host ended the session.');
+        }, HOST_GRACE);
       } else {
         if (activeRoom.presenterId === peerId) {
           activeRoom.presenterId = activeRoom.hostId;
@@ -878,6 +945,20 @@ function attachSocketHandlers(wssInstance) {
 
 attachSocketHandlers(wssHttp);
 if (wssHttps) attachSocketHandlers(wssHttps);
+
+// Heartbeat: a sleeping laptop or a phone that lost Wi-Fi leaves a half-open socket that never fires
+// 'close'. Ping every PING_EVERY; a socket that did not pong since the last ping is terminated, which
+// fires 'close' → the peer is removed (or the host's grace period starts). Background tabs still pong.
+setInterval(() => {
+  for (const wss of [wssHttp, wssHttps]) {
+    if (!wss) continue;
+    for (const ws of wss.clients) {
+      if (ws.waveAlive === false) { ws.terminate(); continue; }
+      ws.waveAlive = false;
+      try { ws.ping(); } catch {}
+    }
+  }
+}, PING_EVERY);
 
 setInterval(() => {
   for (const room of rooms.values()) {

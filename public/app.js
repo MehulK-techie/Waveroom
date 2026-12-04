@@ -1240,6 +1240,96 @@ function renderRoomState(msg) {
 }
 
 // -------------------- WebSocket + Stream Watchdog --------------------
+// -------------------- Connection resilience (Sprint 8D) --------------------
+// Reconnect with exponential backoff + full jitter (0.5 s → 15 s cap), so a room full of phones that all
+// lost the same Wi-Fi don't stampede the server in lock-step. The session (room code, host key, name)
+// lives in sessionStorage, so a refresh rejoins the same room — the host gets the same room back.
+const SILENT_MS = 10000;
+const SESSION_KEY = 'waveroom.session';
+let reconnectAttempt = 0;
+let lastMsgAt = Date.now();
+
+function reconnectDelay(attempt) {
+  const cap = Math.min(15000, 500 * 2 ** attempt);
+  return Math.round(cap / 2 + Math.random() * (cap / 2));
+}
+
+function scheduleReconnect() {
+  if (state.intentionalLeave || !state.roomCode) return;
+  if (state.reconnectTimer) clearTimeout(state.reconnectTimer);
+  const wait = reconnectDelay(reconnectAttempt);
+  reconnectAttempt += 1;
+  $('codecStatusText').textContent = 'Reconnecting...';
+  setLinkBanner(reconnectAttempt > 3 ? 'Weak connection — still trying to reconnect…' : 'Reconnecting…');
+  state.reconnectTimer = setTimeout(() => { state.reconnectTimer = null; connectAndEnter(state.mode, state.roomCode); }, wait);
+}
+
+function setLinkBanner(text) {
+  let el = document.getElementById('linkBanner');
+  if (!text) { if (el) el.remove(); return; }
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'linkBanner';
+    el.setAttribute('role', 'status');
+    el.setAttribute('aria-live', 'polite');
+    el.style.cssText = 'position:fixed;left:50%;top:12px;transform:translateX(-50%);z-index:9999;padding:6px 12px;border-radius:6px;font:500 13px/1.4 system-ui,sans-serif;background:rgba(20,22,28,.92);color:#f3f4f6;border:1px solid rgba(255,255,255,.12);pointer-events:none';
+    document.body.appendChild(el);
+  }
+  el.textContent = text;
+}
+
+function readSession() {
+  try { return JSON.parse(sessionStorage.getItem(SESSION_KEY) || 'null'); } catch { return null; }
+}
+function writeSession(v) {
+  try { sessionStorage.setItem(SESSION_KEY, JSON.stringify({ ...v, at: Date.now() })); } catch {}
+}
+function clearSession() {
+  try { sessionStorage.removeItem(SESSION_KEY); } catch {}
+}
+
+// Stop every capture track and close every peer connection / audio graph: the camera, mic and
+// screen-share indicators must go off the moment you leave, refresh or close the tab.
+function releaseMedia() {
+  for (const key of ['localBroadcastStream', 'localCallStream', 'pttStream']) {
+    if (state[key]) { try { state[key].getTracks().forEach((t) => t.stop()); } catch {} state[key] = null; }
+  }
+  for (const map of [state.broadcastOutPeers, state.callPeers]) {
+    for (const pc of map.values()) { try { pc.close(); } catch {} }
+    map.clear();
+  }
+  if (state.broadcastInPc) { try { state.broadcastInPc.close(); } catch {} state.broadcastInPc = null; }
+  for (const key of ['captureCtx', 'pttCtx', 'playerCtx']) {
+    if (state[key]) { try { state[key].close(); } catch {} state[key] = null; }
+  }
+  for (const key of ['pingTimer', 'watchdogTimer', 'sessionTimer']) {
+    if (state[key]) { clearInterval(state[key]); state[key] = null; }
+  }
+  if (state.reconnectTimer) { clearTimeout(state.reconnectTimer); state.reconnectTimer = null; }
+}
+
+function leaveRoom() {
+  state.intentionalLeave = true;
+  clearSession();
+  try { if (state.ws && state.ws.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify({ type: 'leave' })); } catch {}
+  releaseMedia();
+}
+
+// Page is going away (refresh, close, navigate, iframe removed): release devices. A refresh keeps the
+// session in sessionStorage, so the next load rejoins; a deliberate leave cleared it already.
+window.addEventListener('pagehide', () => {
+  state.intentionalLeave = true;
+  releaseMedia();
+  try { if (state.ws) state.ws.close(1001, 'pagehide'); } catch {}
+});
+window.addEventListener('online', () => {
+  if (state.reconnectTimer && !state.intentionalLeave) {
+    clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+    connectAndEnter(state.mode, state.roomCode);
+  }
+});
+
 function connectAndEnter(mode, roomCode = '') {
   if (state.connectMode === 'remote' && mode === 'guest') {
     const remoteRaw = ($('remoteHostInput').value || '').trim();
@@ -1262,17 +1352,21 @@ function connectAndEnter(mode, roomCode = '') {
   state.displayName = ($('nameInput').value || '').trim() || (mode === 'host' ? 'Host' : 'Guest');
 
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  if (state.ws && state.ws.readyState <= WebSocket.OPEN) { state.ws.onclose = null; try { state.ws.close(); } catch {} }
   const ws = new WebSocket(`${proto}://${location.host}`);
   ws.binaryType = 'arraybuffer';
   state.ws = ws;
 
   ws.onopen = () => {
     if (state.reconnectTimer) { clearTimeout(state.reconnectTimer); state.reconnectTimer = null; }
-    if (mode === 'host') wsSend({ type: 'create-room', name: state.displayName, roomCode: state.roomCode || roomCode });
+    const saved = readSession();
+    const resumeKey = mode === 'host' && saved && saved.code === (state.roomCode || roomCode) ? saved.hostKey : undefined;
+    if (mode === 'host') wsSend({ type: 'create-room', name: state.displayName, roomCode: state.roomCode || roomCode, resumeKey });
     else wsSend({ type: 'join-room', name: state.displayName, roomCode: state.roomCode || roomCode });
   };
 
   ws.onmessage = async (event) => {
+    lastMsgAt = Date.now();
     if (event.data instanceof ArrayBuffer) {
       if (state.playerNode) state.playerNode.port.postMessage(event.data, [event.data]);
       return;
@@ -1286,12 +1380,20 @@ function connectAndEnter(mode, roomCode = '') {
       case 'room-created':
         state.isHost = true;
         state.roomCode = msg.roomCode;
+        reconnectAttempt = 0;
+        writeSession({ mode: 'host', code: msg.roomCode, hostKey: msg.hostKey, name: state.displayName });
+        setLinkBanner(null);
+        if (msg.resumed && !$('roomView').classList.contains('hidden')) { showToast('Reconnected'); break; }
         enterRoomUI();
         break;
       case 'room-joined':
         state.isHost = false;
         state.roomCode = msg.roomCode;
         state.hostId = msg.hostId;
+        reconnectAttempt = 0;
+        writeSession({ mode: 'guest', code: msg.roomCode, name: state.displayName });
+        setLinkBanner(null);
+        if (!$('roomView').classList.contains('hidden')) { showToast('Reconnected'); break; }
         enterRoomUI();
         if (!state.audioUnlocked) $('enableAudioBtn').classList.remove('hidden');
         break;
@@ -1413,12 +1515,16 @@ function connectAndEnter(mode, roomCode = '') {
         break;
       case 'host-left':
         state.intentionalLeave = true;
+        clearSession();
         showToast(msg.message);
+        releaseMedia();
         setTimeout(() => location.reload(), 1500);
         break;
       case 'error':
         state.intentionalLeave = true;
+        clearSession();
         showToast(msg.message);
+        setLinkBanner(null);
         ws.close();
         break;
       case 'pong':
@@ -1429,18 +1535,27 @@ function connectAndEnter(mode, roomCode = '') {
   };
 
   ws.onclose = () => {
+    if (state.ws !== ws) return; // a superseded socket
     $('statusDot').classList.add('idle');
     if (state.pingTimer) { clearInterval(state.pingTimer); state.pingTimer = null; }
-    if (!state.intentionalLeave && state.roomCode) {
-      $('codecStatusText').textContent = 'Reconnecting...';
-      state.reconnectTimer = setTimeout(() => connectAndEnter(state.mode, state.roomCode), 2000);
-    }
+    if (state.watchdogTimer) { clearInterval(state.watchdogTimer); state.watchdogTimer = null; }
+    scheduleReconnect();
   };
 
+  lastMsgAt = Date.now();
   if (state.pingTimer) clearInterval(state.pingTimer);
   state.pingTimer = setInterval(() => {
     if (ws.readyState === WebSocket.OPEN) {
       wsSend({ type: 'ping', t: Date.now(), lastRtt: state.lastRtt });
+      // Half-open socket (laptop slept, Wi-Fi switched): pongs stopped, but 'close' never fires.
+      if (Date.now() - lastMsgAt > SILENT_MS) {
+        ws.onclose = null;
+        try { ws.close(); } catch {}
+        $('statusDot').classList.add('idle');
+        clearInterval(state.pingTimer); state.pingTimer = null;
+        if (state.watchdogTimer) { clearInterval(state.watchdogTimer); state.watchdogTimer = null; }
+        scheduleReconnect();
+      }
     }
   }, 2500);
 
@@ -1680,13 +1795,22 @@ $('fullscreenBtn').onclick = () => {
 };
 
 $('leaveBtn').onclick = () => {
-  state.intentionalLeave = true;
-  location.reload();
+  leaveRoom();
+  setTimeout(() => location.reload(), 120); // let the 'leave' frame flush
 };
 
 const urlParams = new URLSearchParams(window.location.search);
 const presetRoom = urlParams.get('room');
-if (presetRoom) {
+const resumable = readSession();
+if (resumable && resumable.code && Date.now() - (resumable.at || 0) < 6 * 60 * 60 * 1000 &&
+    (!presetRoom || presetRoom.toUpperCase() === resumable.code)) {
+  // Refresh survival: rejoin the same room as the same role.
+  $('nameInput').value = resumable.name || '';
+  $('roomCodeInput').value = resumable.code;
+  state.roomCode = resumable.code;
+  setLinkBanner('Rejoining room ' + resumable.code + '…');
+  connectAndEnter(resumable.mode === 'host' ? 'host' : 'guest', resumable.code);
+} else if (presetRoom) {
   $('roomCodeInput').value = presetRoom.toUpperCase();
   $('nameInput').focus();
 }
