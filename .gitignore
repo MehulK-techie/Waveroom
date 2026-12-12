@@ -1,14 +1,28 @@
+# Dependencies
 node_modules/
-certs/
-.env
-*.log
-.DS_Store
-Thumbs.db
-node_modules/
+
+# Local settings (keep the template)
 .env
 .env.*
 !.env.example
-certs/*.pem
-certs/*.key
-certs/*.crt
+
+# Auto-generated HTTPS certificates and keys (never commit these)
+certs/
+*.pem
+*.key
+*.crt
+
+# Logs, recordings and temporary files
 *.log
+npm-debug.log*
+logs/
+recordings/
+uploads/
+tmp/
+*.tmp
+
+# OS / editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

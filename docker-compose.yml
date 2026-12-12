@@ -2,7 +2,11 @@ services:
   waveroom:
     build: .
     container_name: waveroom
+    # The image runs in cloud mode (HTTP only on port 3000).
+    # Put a reverse proxy or Cloudflare Tunnel in front for HTTPS.
     ports:
-      - "3443:3443"
       - "3000:3000"
+    environment:
+      - CLOUD_MODE=true
+      - HTTP_PORT=3000
     restart: unless-stopped
