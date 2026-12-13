@@ -26,3 +26,9 @@ tmp/
 Thumbs.db
 .vscode/
 .idea/
+
+# Desktop app (Tauri) build output
+build/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/binaries/

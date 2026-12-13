@@ -29,7 +29,25 @@ Settings come from environment variables; see [`.env.example`](.env.example). Th
 npm test
 ```
 
-This runs `test/resilience.js`, which starts a real server on port `3997` and checks reconnects, the host grace period and the WebSocket heartbeat. Every line should print `ok` and the run should end with `all passed`. Make sure nothing else is using port 3997.
+This runs two suites against a real server:
+
+- `test/resilience.js` (port `3997`): reconnects, the host grace period and the WebSocket heartbeat.
+- `test/host-controls.js` (port `3996`): host and co-host permissions, the waiting room and lock, mute / unmute rules, spotlight, hands, chat history, replies, reactions, polls, notes and `/health`.
+
+Every line should print `ok` and each run should end with `all passed`. Make sure nothing else is using those ports. `npm run test:bundle` runs the host-controls suite against the bundled desktop server in `build/server/`.
+
+## Working on the desktop app
+
+The desktop app lives in `src-tauri/` (Tauri v2). You need [Rust](https://rustup.rs/) and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS.
+
+```bash
+npm run build          # bundle the server + client into build/server/
+npm run fetch:node     # download the pinned Node.js runtime into src-tauri/binaries/
+cd src-tauri && cargo check
+cd .. && npm run desktop:dev
+```
+
+Pull requests run `npm test`, `npm run build`, `npm run test:bundle` and `cargo check` (warnings fail) in CI.
 
 If you change behaviour that a test covers, update the test in the same pull request. New features are much easier to review with a test next to them.
 
@@ -39,9 +57,9 @@ If you change behaviour that a test covers, update the test in the same pull req
 - **Describe what and why** in the PR: what problem it solves, how you tested it, and screenshots or a short clip for UI changes.
 - **Run `npm test`** before opening the PR and say in the description that it passes.
 - **Test on more than one device** when you touch calls, audio or streaming. A laptop plus a phone on the same Wi-Fi catches most issues.
-- **Match the existing style:** 2-space indentation, single quotes, semicolons, `'use strict'` in Node files, and no new build tooling for `public/`.
+- **Match the existing style:** 2-space indentation, single quotes, semicolons, `'use strict'` in Node files, `cargo fmt` for Rust, and no new build tooling for `public/`.
 - **Keep dependencies light.** Discuss a new npm dependency in an issue first.
-- **Never commit secrets or generated files**: `.env`, anything in `certs/`, `node_modules/`, logs or uploaded media. `.gitignore` already covers these.
+- **Never commit secrets or generated files**: `.env`, anything in `certs/`, updater signing keys, `node_modules/`, `build/`, `src-tauri/target/`, `src-tauri/binaries/`, logs or uploaded media. `.gitignore` already covers these.
 - Use clear commit messages, for example `fix: rejoin room after Wi-Fi drop` or `feat: add host lock for chat`.
 
 ## Reporting bugs

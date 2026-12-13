@@ -1,0 +1,71 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "WaveRoom",
+  "version": "../package.json",
+  "identifier": "dev.mehulk.waveroom",
+  "build": {
+    "beforeDevCommand": "npm run build",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../desktop/splash"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi", "rpm", "appimage", "app", "dmg"],
+    "createUpdaterArtifacts": false,
+    "category": "SocialNetworking",
+    "license": "MIT",
+    "copyright": "Copyright (c) 2026 Mehul Kumar",
+    "publisher": "Mehul Kumar",
+    "homepage": "https://github.com/MehulK-techie/Waveroom",
+    "shortDescription": "Watch parties, lossless audio, video calls and a synced Music Jam",
+    "longDescription": "WaveRoom is a self-hosted room for watch parties, lossless audio streaming, video calls, chat, polls and a synced Music Jam. The desktop app starts its own room server, so friends on the same Wi-Fi (or through your tunnel URL) can join from any browser.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "externalBin": ["binaries/node"],
+    "resources": {
+      "../build/server/": "server/"
+    },
+    "linux": {
+      "rpm": { "release": "1", "depends": [] },
+      "appimage": { "bundleMediaFramework": false }
+    },
+    "macOS": {
+      "minimumSystemVersion": "11.0",
+      "signingIdentity": "-",
+      "hardenedRuntime": true,
+      "entitlements": "./Entitlements.plist",
+      "dmg": {
+        "windowSize": { "width": 660, "height": 400 },
+        "appPosition": { "x": 180, "y": 180 },
+        "applicationFolderPosition": { "x": 480, "y": 180 }
+      }
+    },
+    "windows": {
+      "nsis": { "installMode": "currentUser" },
+      "wix": { "language": "en-US" }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "endpoints": [
+        "https://github.com/MehulK-techie/Waveroom/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

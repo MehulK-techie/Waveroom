@@ -61,8 +61,46 @@ const state = {
   movieObjectUrl: null,
   ytPlayer: null,
   ytReady: false,
-  suppressSyncEvents: false
+  suppressSyncEvents: false,
+  // Host / co-host controls and room flags (all enforced by the server; mirrored here for the UI)
+  isCoHost: false,
+  room: { locked: false, waitingRoom: false, allowUnmute: true, allowChat: true, allowGuestShare: true, allowGuestQueue: true, allowAllDj: false },
+  spotlightId: null,
+  waiting: [],
+  // Pre-join lobby + devices
+  devices: loadDevicePrefs(),
+  lobbyStream: null,
+  joinWithMic: true,
+  joinWithCam: true,
+  pendingJoin: null,
+  negotiateOnJoin: false,
+  pttUnmuted: false,
+  // Layout + active speaker
+  layout: localStorage.getItem('waveroom.layout') || 'auto',
+  tiles: new Map(),
+  pinnedId: null,
+  chimeCtx: null,
+  levels: new Map(),
+  levelCtx: null,
+  activeSpeakerId: null,
+  // Chat, polls, notes, clips
+  chat: [],
+  replyTo: null,
+  polls: [],
+  decisions: [],
+  notes: '',
+  pendingRemoteNotes: null,
+  clips: [],
+  recorder: null
 };
+
+function loadDevicePrefs() {
+  try { return { audioIn: '', videoIn: '', audioOut: '', ...JSON.parse(localStorage.getItem('waveroom.devices') || '{}') }; } catch { return { audioIn: '', videoIn: '', audioOut: '' }; }
+}
+function saveDevicePrefs() {
+  try { localStorage.setItem('waveroom.devices', JSON.stringify(state.devices)); } catch {}
+}
+const isMod = () => state.isHost || state.isCoHost;
 
 // -------------------- Subtle Spectrum Visualizer --------------------
 function startVisualizerLoop() {
@@ -127,20 +165,6 @@ function spawnReaction(emoji) {
   el.style.right = `${10 + Math.random() * 70}px`;
   box.appendChild(el);
   setTimeout(() => el.remove(), 2000);
-}
-
-function appendChat(name, text, isHost) {
-  const box = $('chatMessages');
-  const div = document.createElement('div');
-  div.className = 'chat-item';
-  const strong = document.createElement('strong');
-  strong.textContent = isHost ? `${name} (Host)` : name;
-  const span = document.createElement('span');
-  span.textContent = text;
-  div.appendChild(strong);
-  div.appendChild(span);
-  box.appendChild(div);
-  box.scrollTop = box.scrollHeight;
 }
 
 function wsSend(obj) {
@@ -241,6 +265,7 @@ async function fetchServerInfo(roomCode, chosenIp = '') {
     $('qrImg').src = info.qrDataUrl;
     $('lanUrlText').textContent = info.lanUrl;
     $('httpFallbackText').textContent = info.lanHttpUrl ? `Phone alt: ${info.lanHttpUrl}` : '';
+    applyShareInfo(info);
 
     const ipSel = $('ipSelect');
     if (info.allIps && info.allIps.length > 1) {
@@ -402,61 +427,100 @@ function updateEffectiveVolume() {
 }
 
 // -------------------- Google Meet–Style Camera & Mic Mesh --------------------
-async function toggleMeetMedia(kind) {
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+function audioConstraints() {
+  const c = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  if (state.devices.audioIn) c.deviceId = { exact: state.devices.audioIn };
+  return c;
+}
+function videoConstraints() {
+  const c = { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 24 } };
+  if (state.devices.videoIn) c.deviceId = { exact: state.devices.videoIn };
+  return c;
+}
+async function getTrack(kind) {
+  const constraints = kind === 'audio' ? { audio: audioConstraints() } : { video: videoConstraints() };
+  try {
+    const s = await navigator.mediaDevices.getUserMedia(constraints);
+    return kind === 'audio' ? s.getAudioTracks()[0] : s.getVideoTracks()[0];
+  } catch (err) {
+    // A saved device that was unplugged: fall back to the system default once.
+    if ((err.name === 'OverconstrainedError' || err.name === 'NotFoundError') && (kind === 'audio' ? state.devices.audioIn : state.devices.videoIn)) {
+      if (kind === 'audio') state.devices.audioIn = ''; else state.devices.videoIn = '';
+      saveDevicePrefs();
+      return getTrack(kind);
+    }
+    throw err;
+  }
+}
+
+// Turns camera / microphone on or off. Turning the camera off releases it (the camera light goes off);
+// the mic track is kept and only disabled so unmuting (and Space push-to-talk) is instant.
+async function setMeetMedia({ cam = state.camOn, mic = state.micOn } = {}) {
+  if ((cam || mic) && (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)) {
     showToast('Camera/Mic requires HTTPS (open the https:// link on port 3443)');
-    return;
+    return false;
+  }
+  if (mic && !state.micOn && state.roomCode && !isMod() && !state.room.allowUnmute) {
+    showToast('The host has turned off unmuting for participants');
+    mic = false;
   }
 
-  const nextCam = kind === 'cam' ? !state.camOn : state.camOn;
-  const nextMic = kind === 'mic' ? !state.micOn : state.micOn;
-
-  if (!nextCam && !nextMic) {
-    if (state.localCallStream) {
-      state.localCallStream.getTracks().forEach((t) => t.stop());
+  let added = false;
+  try {
+    if (!cam && !mic) {
+      if (state.localCallStream) state.localCallStream.getTracks().forEach((t) => t.stop());
       state.localCallStream = null;
-    }
-    state.camOn = false;
-    state.micOn = false;
-  } else {
-    try {
-      if (!state.localCallStream) {
-        state.localCallStream = await navigator.mediaDevices.getUserMedia({
-          video: nextCam ? { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 24 } } : false,
-          audio: nextMic ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true } : false
-        });
-      } else {
-        // Add missing track if turning on cam while mic was already on, or vice versa
-        if (nextCam && !state.localCallStream.getVideoTracks().length) {
-          const vs = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 360 } } });
-          state.localCallStream.addTrack(vs.getVideoTracks()[0]);
-        }
-        if (nextMic && !state.localCallStream.getAudioTracks().length) {
-          const as = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
-          state.localCallStream.addTrack(as.getAudioTracks()[0]);
-        }
-        state.localCallStream.getVideoTracks().forEach((t) => { t.enabled = nextCam; });
-        state.localCallStream.getAudioTracks().forEach((t) => { t.enabled = nextMic; });
+    } else {
+      if (!state.localCallStream) state.localCallStream = new MediaStream();
+      const s = state.localCallStream;
+      if (cam && !s.getVideoTracks().some((t) => t.readyState === 'live')) {
+        s.getVideoTracks().forEach((t) => s.removeTrack(t));
+        s.addTrack(await getTrack('video'));
+        added = true;
       }
-      state.camOn = nextCam;
-      state.micOn = nextMic;
-    } catch (err) {
-      showToast(`Media access error: ${err.message}`);
-      return;
+      if (mic && !s.getAudioTracks().some((t) => t.readyState === 'live')) {
+        s.getAudioTracks().forEach((t) => s.removeTrack(t));
+        s.addTrack(await getTrack('audio'));
+        added = true;
+      }
+      if (!cam) s.getVideoTracks().forEach((t) => { t.stop(); s.removeTrack(t); });
+      s.getAudioTracks().forEach((t) => { t.enabled = mic; });
     }
+  } catch (err) {
+    showToast(`Media access error: ${err.message}`);
+    return false;
   }
 
-  $('toggleMicBtn').classList.toggle('btn-active', state.micOn);
-  $('toggleCamBtn').classList.toggle('btn-active', state.camOn);
+  state.camOn = cam;
+  state.micOn = mic;
+  updateMediaButtons();
   wsSend({ type: 'media-presence', camOn: state.camOn, micOn: state.micOn });
 
-  // Renegotiate call connections with all peers
-  for (const p of state.peersSnapshot) {
-    if (p.id !== state.peerId) {
-      await initiateCallPeer(p.id);
+  // New tracks need a fresh offer to every peer; enabling/disabling an existing track does not.
+  if (added) {
+    for (const p of state.peersSnapshot) {
+      if (p.id !== state.peerId) await initiateCallPeer(p.id);
     }
   }
+  watchLevel(state.peerId, state.localCallStream);
   renderMeetStrip();
+  return true;
+}
+
+async function toggleMeetMedia(kind) {
+  return setMeetMedia({
+    cam: kind === 'cam' ? !state.camOn : state.camOn,
+    mic: kind === 'mic' ? !state.micOn : state.micOn
+  });
+}
+
+function updateMediaButtons() {
+  $('toggleMicBtn').classList.toggle('btn-active', state.micOn);
+  $('toggleCamBtn').classList.toggle('btn-active', state.camOn);
+  $('toggleMicBtn').querySelector('span').textContent = state.micOn ? 'Mic on' : 'Muted';
+  $('toggleCamBtn').querySelector('span').textContent = state.camOn ? 'Cam on' : 'Cam off';
+  const locked = state.roomCode && !isMod() && !state.room.allowUnmute && !state.micOn;
+  $('toggleMicBtn').title = locked ? 'The host has turned off unmuting' : 'Microphone (Ctrl/Cmd+D, hold Space to talk)';
 }
 
 async function initiateCallPeer(targetId) {
@@ -517,7 +581,13 @@ async function handleCallSignal(fromId, signal) {
   }
 
   if (signal.sdp) {
-    await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+    // Both sides offered at once (glare): our pc was replaced while answering, so drop the stale answer.
+    if (signal.sdp.type === 'answer' && pc.signalingState !== 'have-local-offer') return;
+    try {
+      await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+    } catch {
+      return;
+    }
     await flushIce('call', fromId, pc);
     if (signal.sdp.type === 'offer') {
       const answer = await pc.createAnswer();
@@ -530,56 +600,6 @@ async function handleCallSignal(fromId, signal) {
     } else {
       bufferIce('call', fromId, signal.candidate);
     }
-  }
-}
-
-function renderMeetStrip() {
-  const strip = $('meetStrip');
-  const activePeers = state.peersSnapshot.filter((p) => p.camOn || p.micOn || p.handRaised);
-  if (activePeers.length === 0) {
-    strip.classList.add('hidden');
-    strip.innerHTML = '';
-    return;
-  }
-
-  strip.classList.remove('hidden');
-  strip.innerHTML = '';
-  for (const p of activePeers) {
-    const tile = document.createElement('div');
-    tile.className = 'meet-tile';
-
-    const stream = p.id === state.peerId ? state.localCallStream : state.remoteCallStreams.get(p.id);
-    if (p.camOn && stream && stream.getVideoTracks().length) {
-      const v = document.createElement('video');
-      v.srcObject = stream;
-      v.autoplay = true;
-      v.playsInline = true;
-      v.muted = (p.id === state.peerId);
-      v.play().catch(() => {});
-      tile.appendChild(v);
-    } else {
-      const av = document.createElement('div');
-      av.className = 'meet-avatar';
-      av.textContent = (p.name || 'U').slice(0, 1).toUpperCase();
-      tile.appendChild(av);
-
-      if (stream && p.id !== state.peerId) {
-        const a = document.createElement('audio');
-        a.srcObject = stream;
-        a.autoplay = true;
-        a.play().catch(() => {});
-        tile.appendChild(a);
-      }
-    }
-
-    const lbl = document.createElement('div');
-    lbl.className = 'meet-label';
-    const status = [p.name];
-    if (p.handRaised) status.push('[Hand]');
-    if (!p.micOn) status.push('[Muted]');
-    lbl.textContent = status.join(' ');
-    tile.appendChild(lbl);
-    strip.appendChild(tile);
   }
 }
 
@@ -1127,6 +1147,22 @@ function renderRoomState(msg) {
   state.activeQueueItem = msg.activeQueueItem || null;
   state.presenterId = msg.presenterId || msg.hostId;
   state.allowGuestShare = Boolean(msg.allowGuestShare);
+  state.room = {
+    locked: Boolean(msg.locked),
+    waitingRoom: Boolean(msg.waitingRoom),
+    allowUnmute: msg.allowUnmute !== false,
+    allowChat: msg.allowChat !== false,
+    allowGuestShare: Boolean(msg.allowGuestShare),
+    allowGuestQueue: Boolean(msg.allowGuestQueue),
+    allowAllDj: Boolean(msg.allowAllDj)
+  };
+  state.spotlightId = msg.spotlightId || null;
+  state.waiting = Array.isArray(msg.waiting) ? msg.waiting : [];
+  state.hostId = msg.hostId;
+  const meNow = state.peersSnapshot.find((p) => p.id === state.peerId);
+  const wasMod = isMod();
+  state.isCoHost = Boolean(meNow && meNow.isCoHost);
+  if (wasMod !== isMod()) showToast(isMod() ? 'You are now a co-host' : 'You are no longer a co-host');
   state.streamMode = msg.streamMode;
   state.pcmActive = msg.pcmActive;
   if (msg.createdAt) state.roomCreatedAt = msg.createdAt;
@@ -1157,8 +1193,10 @@ function renderRoomState(msg) {
     $('stopStreamBtn').classList.remove('hidden');
   }
 
-  if (!state.isHost) {
+  if (!isMod()) {
     $('shareScreenBtn').classList.toggle('hidden', !state.allowGuestShare);
+  } else {
+    $('shareScreenBtn').classList.remove('hidden');
   }
 
   // If I am NOT the active presenter, render incoming stream stage
@@ -1192,50 +1230,17 @@ function renderRoomState(msg) {
 
   $('peerCount').textContent = String(state.peersSnapshot.length);
   $('allowAllDjCheck').checked = Boolean(msg.allowAllDj);
-  $('allowGuestShareCheck').checked = Boolean(msg.allowGuestShare);
-  $('allowGuestQueueCheck').checked = Boolean(msg.allowGuestQueue);
-
-  // Sort raised hands to top of People list
-  const sortedPeers = [...state.peersSnapshot].sort((a, b) => (b.handRaised ? 1 : 0) - (a.handRaised ? 1 : 0));
-  const list = $('peerList');
-  list.innerHTML = '';
-  for (const p of sortedPeers) {
-    const row = document.createElement('div');
-    row.className = 'peer-row';
-
-    const left = document.createElement('div');
-    left.style.minWidth = '0';
-
-    const nameEl = document.createElement('div');
-    nameEl.className = 'peer-name';
-    nameEl.textContent = `${p.name}${p.id === state.peerId ? ' (You)' : ''}${p.handRaised ? ' · Hand raised' : ''}`;
-
-    const metaEl = document.createElement('div');
-    metaEl.className = 'peer-meta';
-    const bits = [`${p.pingMs} ms`];
-    if (p.isPresenter) bits.push('presenting');
-    if (p.pocketMode) bits.push('audio only');
-    if (p.lipSyncMs) bits.push(`+${p.lipSyncMs}ms`);
-    metaEl.textContent = bits.join(' · ');
-
-    left.appendChild(nameEl);
-    left.appendChild(metaEl);
-    row.appendChild(left);
-
-    if (state.isHost && !p.isHost) {
-      const btn = document.createElement('button');
-      const active = p.isDj || msg.allowAllDj;
-      btn.className = `btn btn-xs ${active ? 'btn-active' : 'btn-secondary'}`;
-      btn.textContent = active ? 'Control on' : 'Allow control';
-      btn.onclick = () => wsSend({ type: 'toggle-dj', targetId: p.id, enabled: !p.isDj });
-      row.appendChild(btn);
-    } else {
-      const tag = document.createElement('span');
-      tag.className = 'role-tag';
-      tag.textContent = p.isHost ? 'Host' : (p.isDj || msg.allowAllDj ? 'Control' : 'Guest');
-      row.appendChild(tag);
+  renderHostControls();
+  renderPeople();
+  renderChatPermissions();
+  updateMediaButtons();
+  if (state.negotiateOnJoin) {
+    // We joined with camera/mic already on: offer to everyone who has no media of their own
+    // (peers with media send us their offer from 'peer-joined', which avoids offer glare).
+    state.negotiateOnJoin = false;
+    for (const p of state.peersSnapshot) {
+      if (p.id !== state.peerId && !p.camOn && !p.micOn) initiateCallPeer(p.id);
     }
-    list.appendChild(row);
   }
 }
 
@@ -1306,6 +1311,9 @@ function releaseMedia() {
     if (state[key]) { clearInterval(state[key]); state[key] = null; }
   }
   if (state.reconnectTimer) { clearTimeout(state.reconnectTimer); state.reconnectTimer = null; }
+  if (state.lobbyStream) { try { state.lobbyStream.getTracks().forEach((t) => t.stop()); } catch {} state.lobbyStream = null; }
+  if (state.recorder) { try { state.recorder.mr.stop(); } catch {} }
+  if (state.levelCtx) { try { state.levelCtx.close(); } catch {} state.levelCtx = null; state.levels.clear(); }
 }
 
 function leaveRoom() {
@@ -1331,21 +1339,7 @@ window.addEventListener('online', () => {
 });
 
 function connectAndEnter(mode, roomCode = '') {
-  if (state.connectMode === 'remote' && mode === 'guest') {
-    const remoteRaw = ($('remoteHostInput').value || '').trim();
-    if (remoteRaw && /^https?:\/\//i.test(remoteRaw)) {
-      try {
-        const targetUrl = new URL(remoteRaw);
-        if (targetUrl.origin !== window.location.origin) {
-          if (roomCode && !targetUrl.searchParams.get('room')) {
-            targetUrl.searchParams.set('room', roomCode);
-          }
-          window.location.href = targetUrl.toString();
-          return;
-        }
-      } catch {}
-    }
-  }
+  if (maybeRedirectRemote(mode, roomCode)) return;
 
   state.mode = mode;
   state.intentionalLeave = false;
@@ -1379,12 +1373,14 @@ function connectAndEnter(mode, roomCode = '') {
         break;
       case 'room-created':
         state.isHost = true;
+        state.peerId = msg.peerId || state.peerId;
         state.roomCode = msg.roomCode;
         reconnectAttempt = 0;
         writeSession({ mode: 'host', code: msg.roomCode, hostKey: msg.hostKey, name: state.displayName });
         setLinkBanner(null);
         if (msg.resumed && !$('roomView').classList.contains('hidden')) { showToast('Reconnected'); break; }
         enterRoomUI();
+        applyJoinMedia();
         break;
       case 'room-joined':
         state.isHost = false;
@@ -1395,6 +1391,7 @@ function connectAndEnter(mode, roomCode = '') {
         setLinkBanner(null);
         if (!$('roomView').classList.contains('hidden')) { showToast('Reconnected'); break; }
         enterRoomUI();
+        applyJoinMedia();
         if (!state.audioUnlocked) $('enableAudioBtn').classList.remove('hidden');
         break;
       case 'room-state':
@@ -1438,6 +1435,7 @@ function connectAndEnter(mode, roomCode = '') {
           state.callPeers.delete(msg.peerId);
         }
         state.remoteCallStreams.delete(msg.peerId);
+        unwatchLevel(msg.peerId);
         renderMeetStrip();
         break;
       case 'stream-stopped':
@@ -1490,10 +1488,11 @@ function connectAndEnter(mode, roomCode = '') {
         }
         break;
       case 'force-mute':
-        if (state.micOn) {
-          await toggleMeetMedia('mic');
-          showToast('Host muted your microphone');
+        if (state.micOn || state.pttUnmuted) {
+          state.pttUnmuted = false;
+          await setMeetMedia({ mic: false });
         }
+        showToast(msg.reason || (msg.by ? `${msg.by} muted your microphone` : 'Your microphone was muted'));
         break;
       case 'reaction':
         spawnReaction(msg.emoji);
@@ -1508,7 +1507,52 @@ function connectAndEnter(mode, roomCode = '') {
         if (msg.speaking) showToast(`${msg.name} is speaking`);
         break;
       case 'chat':
-        appendChat(msg.fromName, msg.text, msg.isHost);
+        addChatMessage(msg.message);
+        break;
+      case 'chat-update':
+        updateChatMessage(msg.message);
+        break;
+      case 'room-extras':
+        applyRoomExtras(msg);
+        break;
+      case 'polls':
+        state.polls = msg.polls || [];
+        renderPolls();
+        break;
+      case 'notes':
+        applyRemoteNotes(msg.notes, msg.by);
+        break;
+      case 'decisions':
+        state.decisions = msg.decisions || [];
+        renderDecisions();
+        break;
+      case 'waiting':
+        showWaitingView(msg.roomTitle);
+        break;
+      case 'knock':
+        playKnockChime();
+        showToast(`${msg.name} is waiting to join`);
+        break;
+      case 'denied':
+      case 'removed':
+        state.intentionalLeave = true;
+        clearSession();
+        showToast(msg.message);
+        releaseMedia();
+        setTimeout(() => location.reload(), 1800);
+        break;
+      case 'force-cam-off':
+        if (state.camOn) await setMeetMedia({ cam: false });
+        showToast(msg.by ? `${msg.by} turned off your camera` : 'Your camera was turned off');
+        break;
+      case 'force-stop-share':
+        if (state.localBroadcastStream) stopBroadcastStream(true);
+        showToast(msg.reason || (msg.by ? `${msg.by} stopped your screen share` : 'Screen share stopped'));
+        break;
+      case 'hand-lowered':
+        state.handRaised = false;
+        $('raiseHandBtn').classList.remove('btn-active');
+        showToast(msg.by ? `${msg.by} lowered your hand` : 'Your hand was lowered');
         break;
       case 'toast':
         showToast(msg.text);
@@ -1577,13 +1621,15 @@ function enterRoomUI() {
   $('roomCodeDisplay').textContent = state.roomCode;
   fetchServerInfo(state.roomCode);
 
+  $('lobbyView').classList.add('hidden');
+  $('waitingView').classList.add('hidden');
+  $('sharePopoverCode').textContent = state.roomCode;
   if (state.isHost) {
     $('hostAppStrip').classList.remove('hidden');
     $('shareLosslessBtn').classList.remove('hidden');
     $('localMovieLabel').classList.remove('hidden');
     $('hostQualityGroup').classList.remove('hidden');
     $('hostPermissionsBox').classList.remove('hidden');
-    $('allowGuestQueueWrap').classList.remove('hidden');
   } else {
     $('hostWinTip').classList.add('hidden');
     $('guestAudioGroup').classList.remove('hidden');
@@ -1601,11 +1647,11 @@ function enterRoomUI() {
 }
 
 // -------------------- Event Listeners --------------------
-$('createRoomBtn').onclick = () => connectAndEnter('host');
+$('createRoomBtn').onclick = () => openLobby('host');
 $('joinRoomBtn').onclick = () => {
   const code = ($('roomCodeInput').value || '').trim().toUpperCase();
   if (!code && state.connectMode === 'lan') return showToast('Enter a room code');
-  connectAndEnter('guest', code);
+  openLobby('guest', code);
 };
 
 $('roomCodeInput').onkeydown = (e) => { if (e.key === 'Enter') $('joinRoomBtn').click(); };
@@ -1617,12 +1663,12 @@ document.querySelectorAll('[data-launch-app]').forEach((btn) => {
 
 $('toggleMicBtn').onclick = () => toggleMeetMedia('mic');
 $('toggleCamBtn').onclick = () => toggleMeetMedia('cam');
-$('raiseHandBtn').onclick = () => {
+function toggleHand() {
   state.handRaised = !state.handRaised;
   $('raiseHandBtn').classList.toggle('btn-active', state.handRaised);
   wsSend({ type: 'raise-hand', raised: state.handRaised });
-};
-$('muteAllBtn').onclick = () => wsSend({ type: 'mute-all' });
+}
+$('raiseHandBtn').onclick = toggleHand;
 
 $('shareScreenBtn').onclick = () => startScreenShare(false);
 $('shareLosslessBtn').onclick = () => startScreenShare(true);
@@ -1655,8 +1701,6 @@ $('contentHintSelect').onchange = async () => {
 
 $('resyncBtn').onclick = () => wsSend({ type: 'resync-request' });
 $('allowAllDjCheck').onchange = (e) => wsSend({ type: 'toggle-dj', targetId: 'ALL', enabled: e.target.checked });
-$('allowGuestShareCheck').onchange = (e) => wsSend({ type: 'toggle-guest-share', enabled: e.target.checked });
-$('allowGuestQueueCheck').onchange = (e) => wsSend({ type: 'toggle-guest-queue', enabled: e.target.checked });
 $('enableAudioBtn').onclick = () => activateGuestAudioAndEarbuds();
 
 $('queueForm').onsubmit = (e) => {
@@ -1731,21 +1775,47 @@ document.querySelectorAll('[data-react]').forEach((btn) => {
   btn.onclick = () => wsSend({ type: 'reaction', emoji: btn.dataset.react });
 });
 
+// Shortcuts: Ctrl/Cmd+D mic, Ctrl/Cmd+E camera, Ctrl/Cmd+Alt+H hand, hold Space to talk, F fullscreen, M mic.
 window.addEventListener('keydown', (e) => {
-  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
-  if (e.code === 'Space' && !state.isHost && state.roomCode && !e.repeat) {
+  const inRoom = Boolean(state.roomCode) && !$('roomView').classList.contains('hidden');
+  const inLobby = !$('lobbyView').classList.contains('hidden');
+  const mod = e.ctrlKey || e.metaKey;
+  const key = (e.key || '').toLowerCase();
+  if (mod && !e.altKey && !e.shiftKey && key === 'd' && (inRoom || inLobby)) {
     e.preventDefault();
-    startPttVoice();
-  } else if ((e.key === 'f' || e.key === 'F') && state.roomCode) {
+    if (inLobby) $('lobbyMicBtn').click(); else toggleMeetMedia('mic');
+    return;
+  }
+  if (mod && !e.altKey && !e.shiftKey && key === 'e' && (inRoom || inLobby)) {
+    e.preventDefault();
+    if (inLobby) $('lobbyCamBtn').click(); else toggleMeetMedia('cam');
+    return;
+  }
+  if (mod && e.altKey && (key === 'h' || e.code === 'KeyH') && inRoom) {
+    e.preventDefault();
+    toggleHand();
+    return;
+  }
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+  if (!inRoom) return;
+  if (e.code === 'Space' && !e.repeat) {
+    e.preventDefault();
+    // Push-to-talk: hold Space to unmute while it is held.
+    if (!state.micOn && (isMod() || state.room.allowUnmute)) {
+      state.pttUnmuted = true;
+      setMeetMedia({ mic: true });
+    }
+  } else if ((key === 'f') && !mod) {
     $('fullscreenBtn').click();
-  } else if ((e.key === 'm' || e.key === 'M') && state.roomCode) {
+  } else if ((key === 'm') && !mod) {
     $('toggleMicBtn').click();
   }
 });
 window.addEventListener('keyup', (e) => {
-  if (e.code === 'Space' && state.pttActive) {
+  if (e.code === 'Space' && state.pttUnmuted) {
     e.preventDefault();
-    stopPttVoice();
+    state.pttUnmuted = false;
+    setMeetMedia({ mic: false });
   }
 });
 
@@ -1753,40 +1823,39 @@ document.querySelectorAll('[data-media]').forEach((btn) => {
   btn.onclick = () => wsSend({ type: 'media-control', action: btn.dataset.media, source: 'remote' });
 });
 
+const RAIL_TABS = { peers: ['tabPeersBtn', 'peersPanel'], chat: ['tabChatBtn', 'chatPanel'], notes: ['tabNotesBtn', 'notesPanel'], clips: ['tabClipsBtn', 'clipsPanel'], queue: ['tabQueueBtn', 'queuePanel'] };
+let activeRailTab = 'peers';
 function setSidebarTab(tab) {
-  $('tabQueueBtn').classList.toggle('active', tab === 'queue');
-  $('tabPeersBtn').classList.toggle('active', tab === 'peers');
-  $('tabChatBtn').classList.toggle('active', tab === 'chat');
-  $('queuePanel').classList.toggle('hidden', tab !== 'queue');
-  $('peersPanel').classList.toggle('hidden', tab !== 'peers');
-  $('chatPanel').classList.toggle('hidden', tab !== 'chat');
+  activeRailTab = tab;
+  for (const [name, [btn, panel]] of Object.entries(RAIL_TABS)) {
+    $(btn).classList.toggle('active', name === tab);
+    $(panel).classList.toggle('hidden', name !== tab);
+  }
+  if (tab === 'chat') {
+    unreadChat = 0;
+    $('chatUnread').classList.add('hidden');
+    const box = $('chatMessages');
+    box.scrollTop = box.scrollHeight;
+  }
 }
-$('tabQueueBtn').onclick = () => setSidebarTab('queue');
-$('tabPeersBtn').onclick = () => setSidebarTab('peers');
-$('tabChatBtn').onclick = () => setSidebarTab('chat');
+for (const name of Object.keys(RAIL_TABS)) $(RAIL_TABS[name][0]).onclick = () => setSidebarTab(name);
 
 $('sidebarToggleBtn').onclick = () => $('workspaceGrid').classList.toggle('sidebar-collapsed');
 
-$('chatForm').onsubmit = (e) => {
-  e.preventDefault();
-  const input = $('chatInput');
-  const text = input.value.trim();
-  if (!text) return;
-  wsSend({ type: 'chat', text });
-  input.value = '';
-};
-
-const copyJoinLink = async () => {
-  const link = state.lanUrl || window.location.href;
+const copyText = async (text, label) => {
+  if (!text) return showToast('Link not available yet');
   try {
-    await navigator.clipboard.writeText(link);
-    showToast('Room link copied');
+    await navigator.clipboard.writeText(text);
+    showToast(`${label} copied`);
   } catch {
-    showToast(link);
+    showToast(text);
   }
 };
+const copyJoinLink = () => copyText(state.lanUrl || window.location.href, 'Room link');
 $('copyLinkBtn').onclick = copyJoinLink;
 $('roomCodeChip').onclick = copyJoinLink;
+$('copyHttpLinkBtn').onclick = () => copyText(state.lanHttpUrl, 'HTTP link');
+$('copyPublicLinkBtn').onclick = () => copyText(publicRoomUrl(), 'Public link');
 
 $('fullscreenBtn').onclick = () => {
   const box = $('cinemaBox');
@@ -1798,6 +1867,1335 @@ $('leaveBtn').onclick = () => {
   leaveRoom();
   setTimeout(() => location.reload(), 120); // let the 'leave' frame flush
 };
+
+// ======================================================================================
+// Pre-join green room, devices, layouts, host controls, chat, polls, notes, clips, desktop
+// ======================================================================================
+
+// -------------------- Popovers --------------------
+const POPOVERS = ['sharePopover', 'hostControlsPopover', 'devicePopover', 'peerMenu'];
+function closePopovers(except = '') {
+  for (const id of POPOVERS) if (id !== except) $(id).classList.add('hidden');
+}
+function togglePopover(id) {
+  const el = $(id);
+  const open = el.classList.contains('hidden');
+  closePopovers(id);
+  el.classList.toggle('hidden', !open);
+  return open;
+}
+// Places a fixed-position popover next to `anchor`, above it when there is no room below.
+function placeFixed(el, anchor) {
+  const r = anchor.getBoundingClientRect();
+  el.style.position = 'fixed';
+  el.classList.remove('hidden');
+  const w = el.offsetWidth;
+  const h = el.offsetHeight;
+  const left = Math.max(8, Math.min(window.innerWidth - w - 8, r.right - w));
+  const below = r.bottom + 6 + h < window.innerHeight - 8;
+  el.style.left = `${left}px`;
+  el.style.top = `${below ? r.bottom + 6 : Math.max(8, r.top - h - 6)}px`;
+}
+document.addEventListener('pointerdown', (e) => {
+  if (e.target.closest('.popover, .pop-anchor, .caret-btn, .peer-more-btn')) return;
+  closePopovers();
+});
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePopovers(); });
+
+// -------------------- Devices --------------------
+const DEVICE_KEYS = { audioinput: 'audioIn', videoinput: 'videoIn', audiooutput: 'audioOut' };
+const canPickSpeaker = typeof HTMLMediaElement !== 'undefined' && 'setSinkId' in HTMLMediaElement.prototype;
+
+async function populateDeviceSelects() {
+  if (!navigator.mediaDevices?.enumerateDevices) return;
+  let devices = [];
+  try { devices = await navigator.mediaDevices.enumerateDevices(); } catch { return; }
+  const names = { audioinput: 'Microphone', videoinput: 'Camera', audiooutput: 'Speaker' };
+  for (const sel of document.querySelectorAll('select[data-device-kind]')) {
+    const kind = sel.dataset.deviceKind;
+    const key = DEVICE_KEYS[kind];
+    sel.innerHTML = '';
+    const def = document.createElement('option');
+    def.value = '';
+    def.textContent = kind === 'audiooutput' && !canPickSpeaker ? 'System default (set by your OS)' : 'System default';
+    sel.appendChild(def);
+    let n = 0;
+    for (const d of devices) {
+      if (d.kind !== kind || !d.deviceId || d.deviceId === 'default' || d.deviceId === 'communications') continue;
+      n += 1;
+      const opt = document.createElement('option');
+      opt.value = d.deviceId;
+      opt.textContent = d.label || `${names[kind]} ${n}`;
+      sel.appendChild(opt);
+    }
+    sel.value = [...sel.options].some((o) => o.value === state.devices[key]) ? state.devices[key] : '';
+    sel.disabled = kind === 'audiooutput' && !canPickSpeaker;
+  }
+}
+navigator.mediaDevices?.addEventListener?.('devicechange', () => populateDeviceSelects());
+
+function applySpeaker() {
+  if (!canPickSpeaker) return;
+  const id = state.devices.audioOut || '';
+  const els = [...document.querySelectorAll('#callAudio audio'), $('remoteVideo'), $('cloudMediaPlayer'), $('hostPreviewVideo')];
+  for (const el of els) { try { el.setSinkId(id).catch(() => {}); } catch {} }
+  if (state.playerCtx && typeof state.playerCtx.setSinkId === 'function') state.playerCtx.setSinkId(id).catch(() => {});
+}
+
+// Swaps the live mic or camera for the newly picked device on every call connection, no renegotiation.
+async function switchLiveDevice(kind) {
+  const s = state.localCallStream;
+  const trackKind = kind === 'audioinput' ? 'audio' : 'video';
+  const old = s ? (trackKind === 'audio' ? s.getAudioTracks()[0] : s.getVideoTracks()[0]) : null;
+  if (!old) return;
+  let fresh;
+  try { fresh = await getTrack(trackKind); } catch (err) { showToast(`Could not switch device: ${err.message}`); return; }
+  if (trackKind === 'audio') fresh.enabled = state.micOn;
+  s.removeTrack(old);
+  s.addTrack(fresh);
+  old.stop();
+  for (const pc of state.callPeers.values()) {
+    for (const sender of pc.getSenders()) {
+      if (sender.track && sender.track.kind === trackKind) sender.replaceTrack(fresh).catch(() => {});
+    }
+  }
+  watchLevel(state.peerId, s);
+  renderMeetStrip();
+}
+
+document.querySelectorAll('select[data-device-kind]').forEach((sel) => {
+  sel.onchange = async () => {
+    const kind = sel.dataset.deviceKind;
+    state.devices[DEVICE_KEYS[kind]] = sel.value;
+    saveDevicePrefs();
+    document.querySelectorAll(`select[data-device-kind="${kind}"]`).forEach((other) => { other.value = sel.value; });
+    if (kind === 'audiooutput') return applySpeaker();
+    if (!$('lobbyView').classList.contains('hidden')) return startLobbyPreview();
+    await switchLiveDevice(kind);
+  };
+});
+
+function openDevicePopover(which, anchor) {
+  const pop = $('devicePopover');
+  const wasOpen = !pop.classList.contains('hidden') && pop.dataset.which === which;
+  closePopovers();
+  if (wasOpen) return;
+  pop.dataset.which = which;
+  $('devPopMic').classList.toggle('hidden', which !== 'mic');
+  $('devPopSpeaker').classList.toggle('hidden', which !== 'mic');
+  $('devPopCam').classList.toggle('hidden', which !== 'cam');
+  populateDeviceSelects().then(() => placeFixed(pop, anchor));
+  placeFixed(pop, anchor);
+}
+$('micDevBtn').onclick = (e) => openDevicePopover('mic', e.currentTarget);
+$('camDevBtn').onclick = (e) => openDevicePopover('cam', e.currentTarget);
+
+// -------------------- Pre-join green room --------------------
+let lobbyMeterRaf = 0;
+let lobbyMeterCtx = null;
+try {
+  const prefs = JSON.parse(localStorage.getItem('waveroom.joinPrefs') || 'null');
+  if (prefs) { state.joinWithMic = prefs.mic !== false; state.joinWithCam = prefs.cam !== false; }
+} catch {}
+
+function stopLobbyStream() {
+  if (lobbyMeterRaf) cancelAnimationFrame(lobbyMeterRaf);
+  lobbyMeterRaf = 0;
+  if (lobbyMeterCtx) { try { lobbyMeterCtx.close(); } catch {} lobbyMeterCtx = null; }
+  if (state.lobbyStream) { state.lobbyStream.getTracks().forEach((t) => t.stop()); state.lobbyStream = null; }
+  $('lobbyVideo').srcObject = null;
+  $('lobbyMicLevel').style.width = '0%';
+}
+
+function renderLobbyToggles() {
+  const mic = $('lobbyMicBtn');
+  const cam = $('lobbyCamBtn');
+  mic.classList.toggle('btn-active', state.joinWithMic);
+  cam.classList.toggle('btn-active', state.joinWithCam);
+  mic.querySelector('span').textContent = state.joinWithMic ? 'Mic on' : 'Mic off';
+  cam.querySelector('span').textContent = state.joinWithCam ? 'Cam on' : 'Cam off';
+  const hasVideo = Boolean(state.lobbyStream && state.lobbyStream.getVideoTracks().length);
+  $('lobbyCamOff').classList.toggle('hidden', hasVideo);
+  try { localStorage.setItem('waveroom.joinPrefs', JSON.stringify({ mic: state.joinWithMic, cam: state.joinWithCam })); } catch {}
+}
+
+function lobbyNotice(text) {
+  $('lobbyNotice').textContent = text || '';
+  $('lobbyNotice').classList.toggle('hidden', !text);
+}
+
+async function startLobbyPreview() {
+  stopLobbyStream();
+  lobbyNotice('');
+  if (!navigator.mediaDevices?.getUserMedia) {
+    state.joinWithMic = false;
+    state.joinWithCam = false;
+    renderLobbyToggles();
+    lobbyNotice('Camera and mic need a secure link (https:// on port 3443, or the desktop app). You can still join to watch and listen.');
+    return;
+  }
+  if (state.joinWithMic || state.joinWithCam) {
+    const want = { audio: state.joinWithMic ? audioConstraints() : false, video: state.joinWithCam ? videoConstraints() : false };
+    try {
+      state.lobbyStream = await navigator.mediaDevices.getUserMedia(want);
+    } catch (err) {
+      // One device missing or blocked: keep whatever still works.
+      try {
+        if (want.audio && want.video) {
+          state.lobbyStream = await navigator.mediaDevices.getUserMedia({ audio: want.audio }).catch(() => navigator.mediaDevices.getUserMedia({ video: want.video }));
+        }
+      } catch {}
+      if (!state.lobbyStream) {
+        state.joinWithMic = false;
+        state.joinWithCam = false;
+      }
+      lobbyNotice(`Couldn't use ${want.video ? 'camera' : 'microphone'}: ${err.message}`);
+    }
+  }
+  if (state.lobbyStream) {
+    if (!state.lobbyStream.getAudioTracks().length) state.joinWithMic = false;
+    if (!state.lobbyStream.getVideoTracks().length) state.joinWithCam = false;
+    $('lobbyVideo').srcObject = state.lobbyStream;
+    $('lobbyVideo').play().catch(() => {});
+    const audio = state.lobbyStream.getAudioTracks()[0];
+    if (audio) {
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        lobbyMeterCtx = new AC();
+        const analyser = lobbyMeterCtx.createAnalyser();
+        analyser.fftSize = 512;
+        lobbyMeterCtx.createMediaStreamSource(new MediaStream([audio])).connect(analyser);
+        const buf = new Uint8Array(analyser.fftSize);
+        const tick = () => {
+          analyser.getByteTimeDomainData(buf);
+          let sum = 0;
+          for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; sum += v * v; }
+          const level = Math.min(1, Math.sqrt(sum / buf.length) * 4);
+          $('lobbyMicLevel').style.width = `${Math.round(level * 100)}%`;
+          lobbyMeterRaf = requestAnimationFrame(tick);
+        };
+        tick();
+      } catch {}
+    }
+  }
+  renderLobbyToggles();
+  populateDeviceSelects();
+}
+
+// Remote mode: a pasted link to another WaveRoom server opens that server instead.
+function maybeRedirectRemote(mode, roomCode) {
+  if (state.connectMode !== 'remote' || mode !== 'guest') return false;
+  const remoteRaw = ($('remoteHostInput').value || '').trim();
+  if (!remoteRaw || !/^https?:\/\//i.test(remoteRaw)) return false;
+  try {
+    const targetUrl = new URL(remoteRaw);
+    if (targetUrl.origin === window.location.origin) return false;
+    if (roomCode && !targetUrl.searchParams.get('room')) targetUrl.searchParams.set('room', roomCode);
+    window.location.href = targetUrl.toString();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function openLobby(mode, roomCode = '') {
+  if (maybeRedirectRemote(mode, roomCode)) return;
+  state.pendingJoin = { mode, roomCode };
+  $('landingView').classList.add('hidden');
+  $('lobbyView').classList.remove('hidden');
+  $('lobbyTitle').textContent = mode === 'host' ? 'Start your room' : `Join room ${roomCode}`;
+  $('lobbySub').textContent = 'Check your camera, microphone and speaker before you go in.';
+  $('lobbyJoinBtn').textContent = mode === 'host' ? 'Start room' : 'Join now';
+  await startLobbyPreview();
+}
+
+$('lobbyMicBtn').onclick = () => { state.joinWithMic = !state.joinWithMic; startLobbyPreview(); };
+$('lobbyCamBtn').onclick = () => { state.joinWithCam = !state.joinWithCam; startLobbyPreview(); };
+$('lobbyBackBtn').onclick = () => {
+  stopLobbyStream();
+  state.pendingJoin = null;
+  $('lobbyView').classList.add('hidden');
+  $('landingView').classList.remove('hidden');
+};
+$('lobbyJoinBtn').onclick = () => {
+  const join = state.pendingJoin;
+  if (!join) return;
+  // Hand the preview tracks straight to the call so the browser doesn't prompt again.
+  const s = state.lobbyStream;
+  state.lobbyStream = null;
+  if (lobbyMeterRaf) cancelAnimationFrame(lobbyMeterRaf);
+  if (lobbyMeterCtx) { try { lobbyMeterCtx.close(); } catch {} lobbyMeterCtx = null; }
+  $('lobbyVideo').srcObject = null;
+  if (s) {
+    const keep = new MediaStream();
+    for (const t of s.getTracks()) {
+      if ((t.kind === 'audio' && state.joinWithMic) || (t.kind === 'video' && state.joinWithCam)) keep.addTrack(t);
+      else t.stop();
+    }
+    state.localCallStream = keep.getTracks().length ? keep : null;
+  }
+  $('lobbyJoinBtn').disabled = true;
+  setTimeout(() => { $('lobbyJoinBtn').disabled = false; }, 1500);
+  connectAndEnter(join.mode, join.roomCode);
+};
+
+// Called once we're in the room: publish what the lobby turned on.
+function applyJoinMedia() {
+  const s = state.localCallStream;
+  state.camOn = Boolean(s && s.getVideoTracks().length);
+  state.micOn = Boolean(s && s.getAudioTracks().length);
+  updateMediaButtons();
+  wsSend({ type: 'media-presence', camOn: state.camOn, micOn: state.micOn });
+  if (s) state.negotiateOnJoin = true;
+  watchLevel(state.peerId, s);
+  applySpeaker();
+  renderMeetStrip();
+}
+
+function showWaitingView(title) {
+  $('landingView').classList.add('hidden');
+  $('lobbyView').classList.add('hidden');
+  $('waitingView').classList.remove('hidden');
+  $('waitingText').textContent = `You'll join ${title || 'the room'} as soon as the host lets you in.`;
+}
+$('waitingCancelBtn').onclick = () => {
+  state.intentionalLeave = true;
+  clearSession();
+  releaseMedia();
+  try { state.ws?.close(); } catch {}
+  location.reload();
+};
+
+// -------------------- Active speaker detection --------------------
+function watchLevel(id, stream) {
+  if (!id) return;
+  const track = stream ? stream.getAudioTracks().find((t) => t.readyState === 'live') : null;
+  const cur = state.levels.get(id);
+  if (!track) { unwatchLevel(id); return; }
+  if (cur && cur.trackId === track.id) return;
+  unwatchLevel(id);
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!state.levelCtx) state.levelCtx = new AC();
+    if (state.levelCtx.state === 'suspended') state.levelCtx.resume().catch(() => {});
+    const source = state.levelCtx.createMediaStreamSource(new MediaStream([track]));
+    const analyser = state.levelCtx.createAnalyser();
+    analyser.fftSize = 512;
+    source.connect(analyser);
+    state.levels.set(id, { trackId: track.id, source, analyser, buf: new Uint8Array(512), level: 0, speaking: false });
+  } catch {}
+}
+function unwatchLevel(id) {
+  const cur = state.levels.get(id);
+  if (!cur) return;
+  try { cur.source.disconnect(); } catch {}
+  state.levels.delete(id);
+}
+setInterval(() => {
+  if (!state.levels.size) return;
+  let loudest = null;
+  let loudestLevel = 0;
+  for (const [id, entry] of state.levels) {
+    const peer = state.peersSnapshot.find((p) => p.id === id);
+    const micOn = id === state.peerId ? state.micOn : Boolean(peer && peer.micOn);
+    entry.analyser.getByteTimeDomainData(entry.buf);
+    let sum = 0;
+    for (let i = 0; i < entry.buf.length; i++) { const v = (entry.buf[i] - 128) / 128; sum += v * v; }
+    const rms = Math.sqrt(sum / entry.buf.length);
+    entry.level = entry.level * 0.6 + rms * 0.4;
+    const speaking = micOn && entry.level > 0.025;
+    if (speaking !== entry.speaking) {
+      entry.speaking = speaking;
+      const t = state.tiles.get(id);
+      if (t) t.el.classList.toggle('speaking', speaking);
+    }
+    if (speaking && entry.level > loudestLevel) { loudest = id; loudestLevel = entry.level; }
+  }
+  if (loudest && loudest !== state.activeSpeakerId) {
+    state.activeSpeakerId = loudest;
+    if (state.layout === 'spotlight' && !state.spotlightId && !state.pinnedId) renderMeetStrip();
+  }
+}, 200);
+
+// -------------------- Call tiles + layouts (Auto-Grid, Spotlight/Presentation, speaker ring) --------------------
+function ensureRemoteAudio(peerId, stream) {
+  const box = $('callAudio');
+  let el = box.querySelector(`audio[data-peer-id="${peerId}"]`);
+  if (!stream || !stream.getAudioTracks().length) { if (el) el.remove(); return; }
+  if (!el) {
+    el = document.createElement('audio');
+    el.dataset.peerId = peerId;
+    el.autoplay = true;
+    box.appendChild(el);
+    if (canPickSpeaker && state.devices.audioOut) el.setSinkId(state.devices.audioOut).catch(() => {});
+  }
+  if (el.srcObject !== stream) {
+    el.srcObject = stream;
+    el.play().catch(() => {});
+  }
+}
+
+function tileFor(peerId) {
+  let t = state.tiles.get(peerId);
+  if (t) return t;
+  const el = document.createElement('div');
+  el.className = 'meet-tile';
+  el.dataset.peerId = peerId;
+  const video = document.createElement('video');
+  video.autoplay = true;
+  video.playsInline = true;
+  video.muted = true; // call audio plays through #callAudio so tiles can move freely
+  const av = document.createElement('div');
+  av.className = 'meet-avatar';
+  const label = document.createElement('div');
+  label.className = 'meet-label';
+  el.append(video, av, label);
+  el.title = 'Double-click to pin';
+  el.ondblclick = () => {
+    state.pinnedId = state.pinnedId === peerId ? null : peerId;
+    renderMeetStrip();
+  };
+  t = { el, video, av, label };
+  state.tiles.set(peerId, t);
+  return t;
+}
+
+function updateTile(p) {
+  const t = tileFor(p.id);
+  const mine = p.id === state.peerId;
+  const stream = mine ? state.localCallStream : state.remoteCallStreams.get(p.id);
+  const hasVideo = Boolean(p.camOn && stream && stream.getVideoTracks().some((tr) => tr.readyState === 'live'));
+  if (hasVideo && t.video.srcObject !== stream) {
+    t.video.srcObject = stream;
+    t.video.play().catch(() => {});
+  }
+  t.video.classList.toggle('hidden', !hasVideo);
+  t.video.classList.toggle('mirror', mine);
+  t.av.classList.toggle('hidden', hasVideo);
+  t.av.textContent = (p.name || '?').slice(0, 1).toUpperCase();
+  const bits = [`${p.name}${mine ? ' (You)' : ''}`];
+  if (p.isHost) bits.push('· Host'); else if (p.isCoHost) bits.push('· Co-host');
+  t.label.textContent = '';
+  const name = document.createElement('span');
+  name.textContent = bits.join(' ');
+  const icons = document.createElement('span');
+  icons.textContent = `${p.handRaised ? '✋ ' : ''}${p.micOn ? '' : '🔇'}`;
+  t.label.append(name, icons);
+  t.el.classList.toggle('hand', Boolean(p.handRaised));
+  t.el.classList.toggle('spotlit', state.spotlightId === p.id);
+  t.el.classList.toggle('pinned', state.pinnedId === p.id);
+  if (!mine) ensureRemoteAudio(p.id, stream);
+  watchLevel(p.id, mine ? (state.micOn ? stream : null) : stream);
+  return t;
+}
+
+function renderMeetStrip() {
+  const peers = state.peersSnapshot.length ? state.peersSnapshot
+    : (state.peerId ? [{ id: state.peerId, name: state.displayName || 'You', camOn: state.camOn, micOn: state.micOn }] : []);
+  const ids = new Set(peers.map((p) => p.id));
+  for (const [id, t] of state.tiles) {
+    if (!ids.has(id)) { t.el.remove(); state.tiles.delete(id); unwatchLevel(id); ensureRemoteAudio(id, null); }
+  }
+  if (state.pinnedId && !ids.has(state.pinnedId)) state.pinnedId = null;
+
+  const callActive = peers.some((p) => p.camOn || p.micOn);
+  const stageBusy = state.streamMode && state.streamMode !== 'idle';
+  let focusId = state.spotlightId && ids.has(state.spotlightId) ? state.spotlightId : null;
+  if (!focusId && state.pinnedId) focusId = state.pinnedId;
+  if (!focusId && state.layout === 'spotlight' && callActive) {
+    focusId = (state.activeSpeakerId && ids.has(state.activeSpeakerId) ? state.activeSpeakerId : null) ||
+      (peers.find((p) => p.camOn) || peers.find((p) => p.micOn) || {}).id || null;
+  }
+  let mode = 'strip';
+  if (focusId) mode = 'focus';
+  else if (callActive && (state.layout === 'grid' || (state.layout === 'auto' && !stageBusy))) mode = 'grid';
+
+  const grid = $('callGrid');
+  const strip = $('meetStrip');
+  const gridMembers = mode === 'grid' ? peers : (mode === 'focus' ? peers.filter((p) => p.id === focusId) : []);
+  const stripMembers = mode === 'grid' ? [] : peers.filter((p) => p.id !== focusId && (p.camOn || p.micOn || p.handRaised));
+
+  grid.classList.toggle('hidden', gridMembers.length === 0);
+  grid.classList.toggle('focus', mode === 'focus');
+  grid.style.setProperty('--cols', String(Math.max(1, Math.ceil(Math.sqrt(gridMembers.length)))));
+  for (const p of gridMembers) grid.appendChild(updateTile(p).el);
+  for (const p of stripMembers) strip.appendChild(updateTile(p).el);
+  // Peers in neither container still need their audio and level meter.
+  for (const p of peers) if (!gridMembers.includes(p) && !stripMembers.includes(p)) { const t = updateTile(p); t.el.remove(); }
+  strip.classList.toggle('hidden', stripMembers.length === 0);
+}
+
+$('layoutSelect').value = state.layout;
+$('layoutSelect').onchange = (e) => {
+  state.layout = e.target.value;
+  state.pinnedId = null;
+  try { localStorage.setItem('waveroom.layout', state.layout); } catch {}
+  renderMeetStrip();
+};
+
+// -------------------- People, waiting room, hands, host controls --------------------
+function canModerateClient(p) {
+  if (!p || p.id === state.peerId) return false;
+  if (state.isHost) return true;
+  return state.isCoHost && !p.isHost && !p.isCoHost;
+}
+
+function playKnockChime() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    const ctx = state.chimeCtx || (state.chimeCtx = new AC());
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    const now = ctx.currentTime;
+    for (const [freq, at] of [[880, 0], [660, 0.18]]) {
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.type = 'sine';
+      o.frequency.value = freq;
+      g.gain.setValueAtTime(0.0001, now + at);
+      g.gain.exponentialRampToValueAtTime(0.2, now + at + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + at + 0.4);
+      o.connect(g).connect(ctx.destination);
+      o.start(now + at);
+      o.stop(now + at + 0.45);
+    }
+  } catch {}
+}
+
+function btn(label, cls, onClick) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = `btn ${cls}`;
+  b.textContent = label;
+  b.onclick = onClick;
+  return b;
+}
+
+function renderHostControls() {
+  const mod = isMod();
+  $('hostControlsBtn').classList.toggle('hidden', !mod);
+  if (!mod) $('hostControlsPopover').classList.add('hidden');
+  $('hostRoleTag').textContent = state.isHost ? 'Host' : 'Co-host';
+  const map = {
+    locked: state.room.locked,
+    waitingRoom: state.room.waitingRoom,
+    allowUnmute: state.room.allowUnmute,
+    allowScreenShare: state.room.allowGuestShare,
+    allowChat: state.room.allowChat,
+    allowMusicJam: state.room.allowGuestQueue
+  };
+  document.querySelectorAll('[data-room-setting]').forEach((input) => { input.checked = Boolean(map[input.dataset.roomSetting]); });
+  const n = state.waiting.length;
+  $('waitingBadge').textContent = String(n);
+  $('waitingBadge').classList.toggle('hidden', !mod || n === 0);
+  $('admitAllBtnPop').disabled = n === 0;
+  $('clearSpotlightBtn').disabled = !state.spotlightId;
+  $('lowerAllHandsBtn').disabled = !state.peersSnapshot.some((p) => p.handRaised);
+}
+document.querySelectorAll('[data-room-setting]').forEach((input) => {
+  input.onchange = () => wsSend({ type: 'room-setting', key: input.dataset.roomSetting, value: input.checked });
+});
+$('hostControlsBtn').onclick = () => togglePopover('hostControlsPopover');
+$('muteAllBtn').onclick = () => wsSend({ type: 'mute-all' });
+$('lowerAllHandsBtn').onclick = () => wsSend({ type: 'lower-all-hands' });
+$('lowerAllBtn').onclick = () => wsSend({ type: 'lower-all-hands' });
+$('admitAllBtnPop').onclick = () => wsSend({ type: 'admit-all' });
+$('admitAllBtn').onclick = () => wsSend({ type: 'admit-all' });
+$('clearSpotlightBtn').onclick = () => wsSend({ type: 'spotlight', targetId: null });
+
+function renderPeople() {
+  const mod = isMod();
+  // Waiting room
+  const wl = $('waitingList');
+  wl.innerHTML = '';
+  $('waitingSection').classList.toggle('hidden', !mod || state.waiting.length === 0);
+  $('waitingCount').textContent = String(state.waiting.length);
+  for (const w of state.waiting) {
+    const row = document.createElement('div');
+    row.className = 'peer-row';
+    const name = document.createElement('div');
+    name.className = 'peer-name';
+    name.textContent = w.name;
+    const acts = document.createElement('div');
+    acts.className = 'queue-btns';
+    acts.append(
+      btn('Admit', 'btn-brand btn-xs', () => wsSend({ type: 'admit', peerId: w.id })),
+      btn('Deny', 'btn-ghost btn-xs', () => wsSend({ type: 'deny', peerId: w.id }))
+    );
+    row.append(name, acts);
+    wl.appendChild(row);
+  }
+
+  // Raise-hand queue (first raised first)
+  const hands = state.peersSnapshot.filter((p) => p.handRaised).sort((a, b) => (a.handRaisedAt || 0) - (b.handRaisedAt || 0));
+  const hq = $('handQueue');
+  hq.innerHTML = '';
+  $('handSection').classList.toggle('hidden', hands.length === 0);
+  $('lowerAllBtn').classList.toggle('hidden', !mod);
+  hands.forEach((p, i) => {
+    const row = document.createElement('div');
+    row.className = 'peer-row';
+    const name = document.createElement('div');
+    name.className = 'peer-name';
+    name.textContent = `${i + 1}. ✋ ${p.name}${p.id === state.peerId ? ' (You)' : ''}`;
+    row.appendChild(name);
+    if (p.id === state.peerId) row.appendChild(btn('Lower', 'btn-ghost btn-xs', toggleHand));
+    else if (canModerateClient(p)) row.appendChild(btn('Lower hand', 'btn-ghost btn-xs', () => wsSend({ type: 'mod-action', action: 'lower-hand', targetId: p.id })));
+    hq.appendChild(row);
+  });
+
+  // Room flags
+  const flags = [];
+  if (state.room.locked) flags.push('Locked');
+  if (state.room.waitingRoom) flags.push('Waiting room');
+  if (!state.room.allowChat) flags.push('Chat off');
+  if (!state.room.allowUnmute) flags.push('Muted by host');
+  $('roomFlags').textContent = flags.join(' · ');
+
+  // Everyone in the room: host, co-hosts, then guests
+  const rank = (p) => (p.isHost ? 0 : p.isCoHost ? 1 : 2);
+  const sorted = [...state.peersSnapshot].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+  const list = $('peerList');
+  list.innerHTML = '';
+  for (const p of sorted) {
+    const row = document.createElement('div');
+    row.className = 'peer-row';
+    const left = document.createElement('div');
+    left.style.minWidth = '0';
+    const nameEl = document.createElement('div');
+    nameEl.className = 'peer-name';
+    nameEl.textContent = `${p.name}${p.id === state.peerId ? ' (You)' : ''}`;
+    const metaEl = document.createElement('div');
+    metaEl.className = 'peer-meta';
+    const bits = [p.micOn ? 'mic on' : 'muted', p.camOn ? 'cam on' : 'cam off', `${p.pingMs} ms`];
+    if (p.isPresenter && state.streamMode !== 'idle') bits.push('presenting');
+    if (state.spotlightId === p.id) bits.push('spotlight');
+    if (p.recording) bits.push('recording');
+    if (p.pocketMode) bits.push('audio only');
+    if (p.lipSyncMs) bits.push(`+${p.lipSyncMs}ms`);
+    metaEl.textContent = bits.join(' · ');
+    left.append(nameEl, metaEl);
+    row.appendChild(left);
+
+    const right = document.createElement('div');
+    right.className = 'queue-btns';
+    const tag = document.createElement('span');
+    tag.className = 'role-tag';
+    tag.textContent = p.isHost ? 'Host' : p.isCoHost ? 'Co-host' : (p.isDj || state.room.allowAllDj ? 'Control' : 'Guest');
+    right.appendChild(tag);
+    if (canModerateClient(p)) {
+      const more = btn('⋯', 'btn-ghost btn-xs peer-more-btn', (e) => openPeerMenu(p, e.currentTarget));
+      more.title = `Manage ${p.name}`;
+      right.appendChild(more);
+    }
+    row.appendChild(right);
+    list.appendChild(row);
+  }
+}
+
+function openPeerMenu(p, anchor) {
+  const menu = $('peerMenu');
+  if (!menu.classList.contains('hidden') && menu.dataset.peerId === p.id) { menu.classList.add('hidden'); return; }
+  closePopovers();
+  menu.dataset.peerId = p.id;
+  menu.innerHTML = '';
+  const title = document.createElement('div');
+  title.className = 'section-head';
+  title.textContent = p.name;
+  menu.appendChild(title);
+  const act = (label, payload, danger = false) => {
+    const b = btn(label, `menu-item ${danger ? 'danger' : ''}`, () => { wsSend(payload); menu.classList.add('hidden'); });
+    menu.appendChild(b);
+    return b;
+  };
+  if (p.micOn) act('Mute', { type: 'mod-action', action: 'mute', targetId: p.id });
+  if (p.camOn) act('Turn off camera', { type: 'mod-action', action: 'cam-off', targetId: p.id });
+  if (p.isPresenter && ['screen', 'file', 'audio', 'pcm'].includes(state.streamMode)) act('Stop screen share', { type: 'mod-action', action: 'stop-share', targetId: p.id });
+  if (p.handRaised) act('Lower hand', { type: 'mod-action', action: 'lower-hand', targetId: p.id });
+  if (state.spotlightId === p.id) act('Remove spotlight', { type: 'spotlight', targetId: null });
+  else act('Spotlight for everyone', { type: 'spotlight', targetId: p.id });
+  if (state.isHost) act(p.isCoHost ? 'Remove co-host' : 'Make co-host', { type: 'mod-action', action: 'cohost', targetId: p.id, enabled: !p.isCoHost });
+  act(p.isDj ? 'Revoke playback control' : 'Allow playback control', { type: 'toggle-dj', targetId: p.id, enabled: !p.isDj });
+  const remove = btn('Remove from room', 'menu-item danger', () => {
+    if (remove.dataset.armed) {
+      wsSend({ type: 'mod-action', action: 'remove', targetId: p.id });
+      menu.classList.add('hidden');
+    } else {
+      remove.dataset.armed = '1';
+      remove.textContent = `Click again to remove ${p.name}`;
+    }
+  });
+  menu.appendChild(remove);
+  placeFixed(menu, anchor);
+}
+
+// -------------------- Chat: persisted session chat, code, links, replies, reactions --------------------
+const CHAT_REACTIONS = [['+1', '👍'], ['bug', '🐛'], ['ship', '🚢'], ['fire', '🔥']];
+let unreadChat = 0;
+const pad2 = (n) => String(n).padStart(2, '0');
+const stamp = (ts) => { const d = new Date(ts); return `@${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
+
+function linkify(text, parent) {
+  const rx = /\bhttps?:\/\/[^\s<>"'`]+/gi;
+  let last = 0;
+  for (const m of text.matchAll(rx)) {
+    const url = m[0].replace(/[),.;:!?]+$/, '');
+    if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+    const a = document.createElement('a');
+    a.href = url;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = url;
+    parent.appendChild(a);
+    last = m.index + url.length;
+  }
+  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+}
+
+// ```blocks```, `inline code` and bare links; everything is built as DOM nodes, never innerHTML.
+function formatMessage(text, parent) {
+  const blocks = text.split('```');
+  blocks.forEach((part, i) => {
+    if (i % 2 === 1 && i < blocks.length - 1) {
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      code.textContent = part.replace(/^[\w+-]*\n/, '').replace(/\n$/, '');
+      pre.appendChild(code);
+      parent.appendChild(pre);
+      return;
+    }
+    const text2 = i % 2 === 1 ? '```' + part : part;
+    text2.split(/`([^`\n]+)`/).forEach((seg, k) => {
+      if (k % 2 === 1) {
+        const code = document.createElement('code');
+        code.textContent = seg;
+        parent.appendChild(code);
+      } else if (seg) {
+        linkify(seg, parent);
+      }
+    });
+  });
+}
+
+function setReply(m) {
+  state.replyTo = m ? m.id : null;
+  $('replyBar').classList.toggle('hidden', !m);
+  if (m) {
+    $('replyBarText').textContent = `Replying to ${m.fromName}: ${m.text.slice(0, 60)}`;
+    $('chatInput').focus();
+  }
+}
+$('replyCancelBtn').onclick = () => setReply(null);
+
+function renderChatItem(m) {
+  const div = document.createElement('div');
+  div.className = 'chat-item';
+  div.dataset.msgId = m.id;
+  if (m.fromId === state.peerId) div.classList.add('mine');
+  if (m.replyTo) {
+    const parent = state.chat.find((x) => x.id === m.replyTo);
+    const q = document.createElement('div');
+    q.className = 'chat-quote';
+    q.textContent = parent ? `↪ ${parent.fromName}: ${parent.text.slice(0, 80)}` : '↪ earlier message';
+    q.onclick = () => document.querySelector(`[data-msg-id="${m.replyTo}"]`)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    div.appendChild(q);
+  }
+  const head = document.createElement('div');
+  head.className = 'chat-head';
+  const who = document.createElement('strong');
+  who.textContent = m.fromName;
+  head.appendChild(who);
+  if (m.isHost || m.isCoHost) {
+    const tag = document.createElement('span');
+    tag.className = 'role-tag';
+    tag.textContent = m.isHost ? 'Host' : 'Co-host';
+    head.appendChild(tag);
+  }
+  const ts = document.createElement('span');
+  ts.className = 'chat-ts';
+  ts.textContent = stamp(m.ts);
+  ts.title = new Date(m.ts).toLocaleString();
+  head.appendChild(ts);
+  div.appendChild(head);
+
+  const body = document.createElement('div');
+  body.className = 'chat-body';
+  formatMessage(m.text, body);
+  div.appendChild(body);
+
+  const foot = document.createElement('div');
+  foot.className = 'chat-foot';
+  for (const [key, emoji] of CHAT_REACTIONS) {
+    const who2 = (m.reactions && m.reactions[key]) || [];
+    if (!who2.length) continue;
+    const chip = btn(`${emoji} ${who2.length}`, `react-chip ${who2.includes(state.displayName) ? 'mine' : ''}`, () => wsSend({ type: 'chat-react', messageId: m.id, reaction: key }));
+    chip.title = who2.join(', ');
+    foot.appendChild(chip);
+  }
+  const actions = document.createElement('span');
+  actions.className = 'chat-actions';
+  for (const [key, emoji] of CHAT_REACTIONS) {
+    const b = btn(emoji, 'react-add', () => wsSend({ type: 'chat-react', messageId: m.id, reaction: key }));
+    b.title = key;
+    actions.appendChild(b);
+  }
+  actions.appendChild(btn('Reply', 'react-add', () => setReply(m)));
+  foot.appendChild(actions);
+  div.appendChild(foot);
+  return div;
+}
+
+function renderChat() {
+  const box = $('chatMessages');
+  box.innerHTML = '';
+  for (const m of state.chat) box.appendChild(renderChatItem(m));
+  box.scrollTop = box.scrollHeight;
+}
+
+function addChatMessage(m) {
+  if (!m) return;
+  state.chat.push(m);
+  if (state.chat.length > 300) state.chat.shift();
+  const box = $('chatMessages');
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  box.appendChild(renderChatItem(m));
+  while (box.children.length > 300) box.firstChild.remove();
+  if (nearBottom || m.fromId === state.peerId) box.scrollTop = box.scrollHeight;
+  if (activeRailTab !== 'chat' && m.fromId !== state.peerId) {
+    unreadChat += 1;
+    $('chatUnread').textContent = String(unreadChat);
+    $('chatUnread').classList.remove('hidden');
+  }
+}
+
+function updateChatMessage(m) {
+  const i = state.chat.findIndex((x) => x.id === m.id);
+  if (i !== -1) state.chat[i] = m;
+  const el = document.querySelector(`[data-msg-id="${m.id}"]`);
+  if (el) el.replaceWith(renderChatItem(m));
+}
+
+function applyRoomExtras(msg) {
+  state.chat = msg.chat || [];
+  state.polls = msg.polls || [];
+  state.decisions = msg.decisions || [];
+  renderChat();
+  renderPolls();
+  renderDecisions();
+  setNotesValue(msg.notes || '', msg.notesBy || '');
+}
+
+function renderChatPermissions() {
+  const blocked = !state.room.allowChat && !isMod();
+  $('chatInput').disabled = blocked;
+  $('chatInput').placeholder = blocked ? 'The host has turned off chat' : 'Message room... (`code`, ```blocks```, links)';
+  $('pollOpenBtn').disabled = blocked;
+  $('notesArea').readOnly = blocked;
+  $('decisionInput').disabled = blocked;
+}
+
+$('chatForm').onsubmit = (e) => {
+  e.preventDefault();
+  const input = $('chatInput');
+  const text = input.value.trim();
+  if (!text) return;
+  wsSend({ type: 'chat', text, replyTo: state.replyTo });
+  input.value = '';
+  input.style.height = '';
+  setReply(null);
+};
+$('chatInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    $('chatForm').requestSubmit();
+  }
+});
+$('chatInput').addEventListener('input', (e) => {
+  e.target.style.height = '';
+  e.target.style.height = `${Math.min(140, e.target.scrollHeight)}px`;
+});
+
+// -------------------- Live quick polls --------------------
+function renderPolls() {
+  const box = $('pollList');
+  box.innerHTML = '';
+  const polls = [...state.polls].reverse().slice(0, 5);
+  for (const poll of polls) {
+    const card = document.createElement('div');
+    card.className = `poll-card ${poll.closed ? 'closed' : ''}`;
+    const q = document.createElement('div');
+    q.className = 'poll-q';
+    q.textContent = poll.question;
+    const meta = document.createElement('div');
+    meta.className = 'poll-meta';
+    const total = poll.options.reduce((n, o) => n + o.votes.length, 0);
+    meta.textContent = `${poll.closed ? 'Closed' : 'Live'} poll by ${poll.by} · ${total} vote${total === 1 ? '' : 's'}`;
+    card.append(q, meta);
+    poll.options.forEach((o, idx) => {
+      const pct = total ? Math.round((o.votes.length / total) * 100) : 0;
+      const mine = o.votes.includes(state.displayName);
+      const opt = btn('', `poll-opt ${mine ? 'mine' : ''}`, () => wsSend({ type: 'poll-vote', pollId: poll.id, option: idx }));
+      opt.disabled = poll.closed;
+      opt.title = o.votes.join(', ');
+      const bar = document.createElement('span');
+      bar.className = 'poll-bar';
+      bar.style.width = `${pct}%`;
+      const label = document.createElement('span');
+      label.className = 'poll-label';
+      label.textContent = `${mine ? '✓ ' : ''}${o.text}`;
+      const count = document.createElement('span');
+      count.className = 'poll-count';
+      count.textContent = `${o.votes.length} · ${pct}%`;
+      opt.append(bar, label, count);
+      card.appendChild(opt);
+    });
+    if (!poll.closed && (isMod() || poll.by === state.displayName)) {
+      card.appendChild(btn('End poll', 'btn-ghost btn-xs', () => wsSend({ type: 'poll-close', pollId: poll.id })));
+    }
+    box.appendChild(card);
+  }
+}
+
+$('pollOpenBtn').onclick = () => {
+  $('pollForm').classList.toggle('hidden');
+  if (!$('pollForm').classList.contains('hidden')) $('pollQuestion').focus();
+};
+$('pollCancelBtn').onclick = () => $('pollForm').classList.add('hidden');
+$('pollAddOptBtn').onclick = () => {
+  const box = $('pollOptions');
+  if (box.children.length >= 6) return;
+  const input = document.createElement('input');
+  input.className = 'input input-sm';
+  input.type = 'text';
+  input.maxLength = 60;
+  input.placeholder = `Option ${box.children.length + 1}`;
+  box.appendChild(input);
+  input.focus();
+};
+$('pollForm').onsubmit = (e) => {
+  e.preventDefault();
+  const question = $('pollQuestion').value.trim();
+  const options = [...$('pollOptions').querySelectorAll('input')].map((i) => i.value.trim()).filter(Boolean);
+  if (!question || options.length < 2) return showToast('Add a question and at least two options');
+  wsSend({ type: 'poll-create', question, options });
+  $('pollQuestion').value = '';
+  $('pollOptions').querySelectorAll('input').forEach((i, k) => { if (k > 1) i.remove(); else i.value = ''; });
+  $('pollForm').classList.add('hidden');
+};
+
+// -------------------- Shared call notes & decisions --------------------
+let notesTimer = null;
+function setNotesValue(text, by) {
+  state.notes = text;
+  $('notesArea').value = text;
+  $('notesMeta').textContent = by ? `Last edit: ${by}` : '';
+  state.pendingRemoteNotes = null;
+  $('notesRemoteBar').classList.add('hidden');
+}
+function applyRemoteNotes(text, by) {
+  if (document.activeElement === $('notesArea') && $('notesArea').value !== text) {
+    state.pendingRemoteNotes = { text, by };
+    $('notesRemoteText').textContent = `${by} updated the notes`;
+    $('notesRemoteBar').classList.remove('hidden');
+    return;
+  }
+  setNotesValue(text, by);
+}
+$('notesLoadBtn').onclick = () => { if (state.pendingRemoteNotes) setNotesValue(state.pendingRemoteNotes.text, state.pendingRemoteNotes.by); };
+$('notesArea').addEventListener('input', () => {
+  clearTimeout(notesTimer);
+  $('notesMeta').textContent = 'Editing…';
+  notesTimer = setTimeout(() => {
+    state.notes = $('notesArea').value;
+    wsSend({ type: 'notes-update', text: state.notes });
+    $('notesMeta').textContent = 'Synced';
+  }, 400);
+});
+
+function renderDecisions() {
+  const list = $('decisionList');
+  list.innerHTML = '';
+  for (const d of state.decisions) {
+    const row = document.createElement('div');
+    row.className = 'decision-row';
+    const text = document.createElement('div');
+    text.className = 'decision-text';
+    text.textContent = d.text;
+    const meta = document.createElement('div');
+    meta.className = 'peer-meta';
+    meta.textContent = `${d.by} ${stamp(d.ts)}`;
+    const left = document.createElement('div');
+    left.style.minWidth = '0';
+    left.append(text, meta);
+    row.appendChild(left);
+    if (isMod() || d.by === state.displayName) row.appendChild(btn('×', 'btn-ghost btn-xs', () => wsSend({ type: 'decision-remove', id: d.id })));
+    list.appendChild(row);
+  }
+}
+$('decisionForm').onsubmit = (e) => {
+  e.preventDefault();
+  const text = $('decisionInput').value.trim();
+  if (!text) return;
+  wsSend({ type: 'decision-add', text });
+  $('decisionInput').value = '';
+};
+$('exportNotesBtn').onclick = () => {
+  const now = new Date();
+  const lines = [`# WaveRoom notes: room ${state.roomCode || ''}`, '', `_Exported ${now.toLocaleString()}_`, '', '## Notes', '', $('notesArea').value || '_No notes_', '', '## Decisions', ''];
+  if (!state.decisions.length) lines.push('_No decisions recorded_');
+  for (const d of state.decisions) lines.push(`- ${d.text} (${d.by}, ${stamp(d.ts)})`);
+  saveBlob(`WaveRoom-notes-${state.roomCode || 'room'}-${fileStamp(now)}.md`, new Blob([lines.join('\n') + '\n'], { type: 'text/markdown' }));
+};
+
+// -------------------- Local recording & clips --------------------
+const fileStamp = (d = new Date()) => `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+
+async function saveBlob(name, blob) {
+  const T = window.__TAURI__;
+  if (T && T.fs && T.path && typeof T.fs.writeFile === 'function') {
+    try {
+      const dir = await T.path.join(await T.path.downloadDir(), 'WaveRoom');
+      await T.fs.mkdir(dir, { recursive: true });
+      const full = await T.path.join(dir, name);
+      await T.fs.writeFile(full, new Uint8Array(await blob.arrayBuffer()));
+      showToast(`Saved to ${full}`);
+      return;
+    } catch (err) {
+      console.warn('[WaveRoom] desktop save failed, using a browser download', err);
+    }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+
+function pickRecorderMime() {
+  if (typeof MediaRecorder === 'undefined') return null;
+  for (const t of ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4']) {
+    if (MediaRecorder.isTypeSupported(t)) return t;
+  }
+  return '';
+}
+
+function drawCover(ctx, video, x, y, w, h) {
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  if (!vw || !vh) return false;
+  const scale = Math.max(w / vw, h / vh);
+  const sw = w / scale;
+  const sh = h / scale;
+  ctx.drawImage(video, (vw - sw) / 2, (vh - sh) / 2, sw, sh, x, y, w, h);
+  return true;
+}
+function drawContain(ctx, video, w, h) {
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  if (!vw || !vh) return;
+  const scale = Math.min(w / vw, h / vh);
+  ctx.drawImage(video, (w - vw * scale) / 2, (h - vh * scale) / 2, vw * scale, vh * scale);
+}
+
+// Composites what is on screen (stage media, or the call grid / spotlight tiles) into one canvas frame.
+function drawRecordingFrame(ctx, w, h) {
+  ctx.fillStyle = '#050507';
+  ctx.fillRect(0, 0, w, h);
+  const grid = $('callGrid');
+  const stage = ['remoteVideo', 'hostPreviewVideo', 'cloudMediaPlayer'].map($).find((el) => !el.classList.contains('hidden') && el.videoWidth);
+  let tiles = [];
+  if (!grid.classList.contains('hidden')) tiles = [...grid.querySelectorAll('.meet-tile')];
+  else if (!stage) tiles = [...$('meetStrip').querySelectorAll('.meet-tile')];
+  if (stage && !tiles.length) {
+    drawContain(ctx, stage, w, h);
+  } else if (tiles.length) {
+    const cols = Math.ceil(Math.sqrt(tiles.length));
+    const rows = Math.ceil(tiles.length / cols);
+    const gap = 8;
+    const cw = (w - gap * (cols + 1)) / cols;
+    const ch = (h - gap * (rows + 1)) / rows;
+    tiles.forEach((el, i) => {
+      const x = gap + (i % cols) * (cw + gap);
+      const y = gap + Math.floor(i / cols) * (ch + gap);
+      const t = state.tiles.get(el.dataset.peerId);
+      ctx.fillStyle = '#101217';
+      ctx.fillRect(x, y, cw, ch);
+      const drewVideo = t && !t.video.classList.contains('hidden') && drawCover(ctx, t.video, x, y, cw, ch);
+      if (!drewVideo) {
+        ctx.fillStyle = '#1f232d';
+        ctx.beginPath();
+        ctx.arc(x + cw / 2, y + ch / 2, Math.min(cw, ch) * 0.16, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#f4f4f5';
+        ctx.font = `600 ${Math.round(Math.min(cw, ch) * 0.14)}px system-ui, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(t ? t.av.textContent : '?', x + cw / 2, y + ch / 2);
+      }
+      if (el.classList.contains('speaking')) {
+        ctx.strokeStyle = '#3b82f6';
+        ctx.lineWidth = 4;
+        ctx.strokeRect(x + 2, y + 2, cw - 4, ch - 4);
+      }
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '500 18px system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(t ? t.label.textContent : '', x + 10, y + ch - 8);
+    });
+  } else {
+    ctx.fillStyle = '#a1a1aa';
+    ctx.font = '600 28px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`WaveRoom · Room ${state.roomCode || ''}`, w / 2, h / 2);
+  }
+}
+
+function renderRecordingUi() {
+  const rec = state.recorder;
+  const label = rec ? (rec.clip ? 'Stop clip' : 'Stop recording') : 'Record';
+  $('recordBtn').querySelector('span').textContent = rec ? 'Stop' : 'Rec';
+  $('recordBtn').classList.toggle('btn-danger', Boolean(rec));
+  $('recordBtn2').textContent = rec ? label : 'Start recording';
+  $('clipBtn2').disabled = Boolean(rec);
+  $('recBadge').classList.toggle('hidden', !rec);
+}
+
+function startRecording(maxMs = 0) {
+  if (state.recorder) { stopRecording(); return; }
+  const mime = pickRecorderMime();
+  if (mime === null) return showToast('Recording is not supported in this browser');
+  const canvas = document.createElement('canvas');
+  canvas.width = 1280;
+  canvas.height = 720;
+  const ctx = canvas.getContext('2d');
+  const AC = window.AudioContext || window.webkitAudioContext;
+  const ac = new AC();
+  const dest = ac.createMediaStreamDestination();
+  const wired = new Set();
+  const wire = (stream) => {
+    for (const t of stream ? stream.getAudioTracks() : []) {
+      if (wired.has(t.id) || t.readyState !== 'live') continue;
+      try { ac.createMediaStreamSource(new MediaStream([t])).connect(dest); wired.add(t.id); } catch {}
+    }
+  };
+  const wireAll = () => {
+    wire(state.localCallStream);
+    for (const s of state.remoteCallStreams.values()) wire(s);
+    wire($('remoteVideo').srcObject);
+    wire(state.localBroadcastStream);
+  };
+  wireAll();
+  drawRecordingFrame(ctx, canvas.width, canvas.height);
+  const out = new MediaStream([...canvas.captureStream(30).getVideoTracks(), ...dest.stream.getAudioTracks()]);
+  let mr;
+  try {
+    mr = new MediaRecorder(out, mime ? { mimeType: mime, videoBitsPerSecond: 4000000 } : undefined);
+  } catch (err) {
+    ac.close();
+    return showToast(`Could not start recording: ${err.message}`);
+  }
+  const chunks = [];
+  const startedAt = Date.now();
+  const frameTimer = setInterval(() => drawRecordingFrame(ctx, canvas.width, canvas.height), 1000 / 30);
+  const audioTimer = setInterval(wireAll, 1000);
+  const badgeTimer = setInterval(() => {
+    const s = Math.floor((Date.now() - startedAt) / 1000);
+    $('recBadgeText').textContent = `REC ${pad2(Math.floor(s / 60))}:${pad2(s % 60)}${maxMs ? ` / ${Math.round(maxMs / 1000)}s` : ''}`;
+  }, 500);
+  mr.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+  mr.onstop = () => {
+    clearInterval(frameTimer);
+    clearInterval(audioTimer);
+    clearInterval(badgeTimer);
+    out.getTracks().forEach((t) => t.stop());
+    ac.close().catch(() => {});
+    const type = mr.mimeType || mime || 'video/webm';
+    const blob = new Blob(chunks, { type });
+    const ext = type.includes('mp4') ? 'mp4' : 'webm';
+    const clip = {
+      id: Math.random().toString(36).slice(2),
+      name: `WaveRoom-${state.roomCode || 'room'}-${maxMs ? 'clip' : 'recording'}-${fileStamp(new Date(startedAt))}.${ext}`,
+      blob,
+      url: URL.createObjectURL(blob),
+      durationMs: Date.now() - startedAt
+    };
+    if (blob.size) state.clips.unshift(clip);
+    state.recorder = null;
+    wsSend({ type: 'recording', active: false });
+    renderRecordingUi();
+    renderClips();
+    showToast(blob.size ? 'Recording saved to Clips' : 'Recording was empty');
+  };
+  mr.start(1000);
+  state.recorder = { mr, clip: Boolean(maxMs), maxTimer: maxMs ? setTimeout(stopRecording, maxMs) : null };
+  wsSend({ type: 'recording', active: true });
+  $('recBadgeText').textContent = 'REC 00:00';
+  renderRecordingUi();
+  showToast(maxMs ? 'Recording a 30 second clip' : 'Recording started');
+}
+
+function stopRecording() {
+  const rec = state.recorder;
+  if (!rec) return;
+  if (rec.maxTimer) clearTimeout(rec.maxTimer);
+  try { rec.mr.stop(); } catch {}
+}
+
+function renderClips() {
+  const list = $('clipList');
+  list.innerHTML = '';
+  $('clipCount').textContent = String(state.clips.length);
+  $('clipCount').classList.toggle('hidden', state.clips.length === 0);
+  if (!state.clips.length) {
+    const empty = document.createElement('div');
+    empty.className = 'invite-sub';
+    empty.textContent = 'No clips yet.';
+    list.appendChild(empty);
+    return;
+  }
+  for (const c of state.clips) {
+    const row = document.createElement('div');
+    row.className = 'peer-row';
+    const left = document.createElement('div');
+    left.style.minWidth = '0';
+    const name = document.createElement('div');
+    name.className = 'peer-name';
+    name.textContent = c.name;
+    const meta = document.createElement('div');
+    meta.className = 'peer-meta';
+    meta.textContent = `${Math.round(c.durationMs / 1000)}s · ${(c.blob.size / 1048576).toFixed(1)} MB`;
+    left.append(name, meta);
+    const acts = document.createElement('div');
+    acts.className = 'queue-btns';
+    acts.append(
+      btn('Download', 'btn-secondary btn-xs', () => saveBlob(c.name, c.blob)),
+      btn('×', 'btn-ghost btn-xs', () => {
+        URL.revokeObjectURL(c.url);
+        state.clips = state.clips.filter((x) => x !== c);
+        renderClips();
+      })
+    );
+    row.append(left, acts);
+    list.appendChild(row);
+  }
+}
+$('recordBtn').onclick = () => startRecording(0);
+$('recordBtn2').onclick = () => startRecording(0);
+$('clipBtn2').onclick = () => startRecording(30000);
+renderClips();
+
+// -------------------- Share Room pill (LAN + tunnel URL) --------------------
+let serverPublicBase = '';
+function publicBase() {
+  const own = (localStorage.getItem('waveroom.publicUrl') || '').trim();
+  return (own || serverPublicBase).replace(/\/+$/, '');
+}
+function publicRoomUrl() {
+  const base = publicBase();
+  return base ? `${base}/?room=${encodeURIComponent(state.roomCode || '')}` : '';
+}
+function applyShareInfo(info) {
+  serverPublicBase = (info.publicUrl || '').replace(/\/?\?room=.*$/, '');
+  if (document.activeElement !== $('publicUrlInput')) $('publicUrlInput').value = publicBase();
+  $('sharePillText').textContent = publicBase() ? 'LAN + tunnel' : `LAN ${info.primaryIp || ''}`.trim();
+  $('copyPublicLinkBtn').disabled = !publicBase();
+}
+$('publicUrlInput').addEventListener('change', (e) => {
+  const v = e.target.value.trim();
+  if (v && !/^https?:\/\//i.test(v)) { showToast('Use a full https:// address'); return; }
+  try { if (v) localStorage.setItem('waveroom.publicUrl', v); else localStorage.removeItem('waveroom.publicUrl'); } catch {}
+  $('sharePillText').textContent = publicBase() ? 'LAN + tunnel' : 'Share room';
+  $('copyPublicLinkBtn').disabled = !publicBase();
+});
+$('sharePillBtn').onclick = () => togglePopover('sharePopover');
+
+// -------------------- Desktop app (Tauri): updates + native links --------------------
+const RELEASES_URL = 'https://github.com/MehulK-techie/Waveroom/releases';
+const TAURI = window.__TAURI__;
+let pendingUpdate = null;
+
+function setUpdateStatus(text) { $('updateStatus').textContent = text || ''; }
+async function openExternal(url) {
+  try {
+    if (TAURI && TAURI.opener) return await TAURI.opener.openUrl(url);
+  } catch {}
+  window.open(url, '_blank', 'noopener');
+}
+
+async function checkForUpdates(manual) {
+  if (!TAURI || !TAURI.updater) {
+    if (manual) openExternal(`${RELEASES_URL}/latest`);
+    return;
+  }
+  setUpdateStatus('Checking…');
+  try {
+    const update = await TAURI.updater.check({ timeout: 15000 });
+    if (!update) {
+      setUpdateStatus(manual ? "You're up to date" : '');
+      return;
+    }
+    const version = String(update.version || '').replace(/^v/, '');
+    // The release workflow marks latest.json "signed": false when no signing key was configured.
+    const signed = !(update.rawJson && update.rawJson.signed === false);
+    pendingUpdate = { update, version, signed };
+    $('updateBtn').textContent = signed ? `Update available (v${version}) — Restart to apply` : `Update available (v${version}) — Download`;
+    $('updateBtn').classList.add('has-update');
+    setUpdateStatus('');
+  } catch (err) {
+    console.warn('[WaveRoom] update check failed', err);
+    setUpdateStatus(manual ? "Couldn't check here — opening GitHub Releases" : '');
+    if (manual) openExternal(`${RELEASES_URL}/latest`);
+  }
+}
+
+async function applyUpdate() {
+  const u = pendingUpdate;
+  if (!u) return checkForUpdates(true);
+  if (!u.signed) return openExternal(`${RELEASES_URL}/tag/v${u.version}`);
+  $('updateBtn').disabled = true;
+  try {
+    let total = 0;
+    let done = 0;
+    setUpdateStatus('Downloading…');
+    await u.update.downloadAndInstall((ev) => {
+      if (ev.event === 'Started') total = ev.data.contentLength || 0;
+      else if (ev.event === 'Progress') {
+        done += ev.data.chunkLength;
+        if (total) setUpdateStatus(`Downloading ${Math.round((done / total) * 100)}%`);
+      } else if (ev.event === 'Finished') setUpdateStatus('Installing…');
+    });
+    leaveRoom();
+    await TAURI.process.relaunch();
+  } catch (err) {
+    console.warn('[WaveRoom] update install failed', err);
+    $('updateBtn').disabled = false;
+    setUpdateStatus('Update failed — opening the download page');
+    openExternal(`${RELEASES_URL}/tag/v${u.version}`);
+  }
+}
+
+if (TAURI) {
+  document.body.classList.add('is-desktop');
+  $('appFooter').classList.remove('hidden');
+  [$('installAppBtnLanding'), $('installAppBtnTop')].forEach((b) => b && b.remove());
+  if (TAURI.app && TAURI.app.getVersion) TAURI.app.getVersion().then((v) => { $('appVersionText').textContent = `WaveRoom v${v}`; }).catch(() => {});
+  $('updateBtn').onclick = () => (pendingUpdate ? applyUpdate() : checkForUpdates(true));
+  // Links in chat open in the system browser instead of replacing the app window.
+  document.addEventListener('click', (e) => {
+    const a = e.target.closest && e.target.closest('a[target="_blank"]');
+    if (a && /^https?:/i.test(a.href)) {
+      e.preventDefault();
+      openExternal(a.href);
+    }
+  });
+  const native = ['app', 'updater', 'process', 'opener', 'fs', 'path'].filter((k) => TAURI[k]).join(',');
+  fetch(`/api/desktop-hello?native=${encodeURIComponent(native)}`).catch(() => {});
+  // Lazy check: well after launch so it never slows startup.
+  setTimeout(() => checkForUpdates(false), 8000);
+}
 
 const urlParams = new URLSearchParams(window.location.search);
 const presetRoom = urlParams.get('room');

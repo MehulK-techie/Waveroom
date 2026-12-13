@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WaveRoom</title>
+  <style>
+    html, body { height: 100%; margin: 0; background: #090a0d; color: #f4f4f5; font: 14px/1.5 "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", sans-serif; }
+    body { display: grid; place-items: center; }
+    .box { text-align: center; max-width: 420px; padding: 24px; }
+    .mark { width: 56px; height: 56px; margin: 0 auto 16px; border-radius: 14px; background: #171a21; border: 1px solid rgba(255,255,255,.17); display: grid; place-items: center; }
+    .mark svg { width: 28px; height: 28px; }
+    .bars path { animation: wave 1.2s ease-in-out infinite; transform-origin: center; }
+    @keyframes wave { 0%, 100% { opacity: .45; } 50% { opacity: 1; } }
+    h1 { font-size: 18px; font-weight: 600; margin: 0 0 4px; }
+    p { color: #a1a1aa; margin: 0; font-size: 13px; }
+    .err { display: none; margin-top: 16px; text-align: left; background: rgba(239,68,68,.1); border: 1px solid rgba(239,68,68,.35); border-radius: 10px; padding: 12px; font-size: 12.5px; color: #fecaca; word-break: break-word; }
+    .err code { font-family: Consolas, ui-monospace, monospace; font-size: 11.5px; color: #f4f4f5; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <div class="mark">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#f4f4f5" stroke-width="2.1" stroke-linecap="round" class="bars"><path d="M4 12v-2m4 5V9m4 8V7m4 7v-4m4 3v-2"/></svg>
+    </div>
+    <h1>Starting WaveRoom</h1>
+    <p id="status">Launching the local room server…</p>
+    <div id="err" class="err"></div>
+  </div>
+  <script>
+    // The desktop shell calls this if the embedded server doesn't come up.
+    window.waveroomStartFailed = function (message, logPath) {
+      document.getElementById('status').textContent = 'WaveRoom could not start its local server.';
+      var el = document.getElementById('err');
+      el.style.display = 'block';
+      el.textContent = message;
+      if (logPath) {
+        var p = document.createElement('div');
+        p.style.marginTop = '8px';
+        p.innerHTML = 'Server log: <code></code>';
+        p.querySelector('code').textContent = logPath;
+        el.appendChild(p);
+      }
+    };
+  </script>
+</body>
+</html>

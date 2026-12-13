@@ -1,0 +1,19 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "waveroom-server",
+  "description": "The WaveRoom UI served by the app's own room server on 127.0.0.1. It can save recordings and notes to Downloads/WaveRoom, open links in the system browser, and install updates. Guests who open the room in their own browser get none of this.",
+  "windows": ["main"],
+  "remote": {
+    "urls": ["http://127.0.0.1:*", "http://localhost:*"]
+  },
+  "permissions": [
+    "core:default",
+    "opener:default",
+    "fs:allow-mkdir",
+    "fs:allow-write-file",
+    {
+      "identifier": "fs:scope",
+      "allow": [{ "path": "$DOWNLOAD/WaveRoom" }, { "path": "$DOWNLOAD/WaveRoom/**" }]
+    }
+  ]
+}

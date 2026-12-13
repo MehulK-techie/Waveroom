@@ -1,0 +1,283 @@
+# Builds the WaveRoom desktop app when a version tag (v6.1.0) is pushed and attaches the
+# installers to a GitHub Release:
+#   Windows  -> .exe (NSIS) + .msi
+#   macOS    -> .dmg + .app (Apple Silicon aarch64 and Intel x86_64)
+#   Linux    -> .rpm (Fedora / RHEL) + .AppImage
+#   Updates  -> latest.json (read by the in-app updater)
+# Each installer embeds a checksum-verified Node.js runtime (scripts/fetch-node.mjs) and the
+# bundled room server (npm run build), so users don't install anything else.
+#
+# In-app updates: set the TAURI_SIGNING_PRIVATE_KEY secret (+ TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+# if the key has one) and TAURI_UPDATER_PUBKEY (as a secret or a repository variable). Then the
+# bundler signs every update artifact, the public key is baked into the app, and latest.json is
+# signed so updates install with one click. Without them latest.json is still published, marked
+# "signed": false, and the app opens the GitHub Release page instead.
+#
+# macOS signing is optional: APPLE_CERTIFICATE (base64 .p12), APPLE_CERTIFICATE_PASSWORD,
+# APPLE_SIGNING_IDENTITY and, for notarization, APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID.
+# Without them the app is ad-hoc signed (see README for the first launch on macOS).
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  create-release:
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.release.outputs.result }}
+    steps:
+      - name: Create draft release
+        id: release
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const tag = context.ref.startsWith('refs/tags/') ? context.ref.slice(10) : `manual-${context.runNumber}`;
+            const { data } = await github.rest.repos.createRelease({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              tag_name: tag,
+              name: `WaveRoom ${tag}`,
+              draft: true,
+              prerelease: tag.includes('-'),
+              generate_release_notes: true,
+              body: [
+                '### Downloads',
+                '- **Windows**: `WaveRoom_*_x64-setup.exe` (recommended) or `WaveRoom_*_x64_en-US.msi`',
+                '- **macOS (Apple Silicon, M1 and later)**: `WaveRoom_*_aarch64.dmg`',
+                '- **macOS (Intel)**: `WaveRoom_*_x64.dmg`',
+                '- **Fedora / RHEL**: `WaveRoom-*.x86_64.rpm` (`sudo dnf install ./WaveRoom-*.rpm`)',
+                '- **Any Linux**: `WaveRoom_*_amd64.AppImage` (`chmod +x`, then run)',
+                '',
+                'Double-click to start: the app runs its own room server. Friends on the same Wi-Fi join from the **Share room** pill.',
+              ].join('\n'),
+            });
+            return data.id;
+
+  desktop:
+    needs: create-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: rpm,appimage
+          - os: macos-latest # Apple Silicon runner
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+          - os: macos-latest # cross-compiles the Intel build
+            target: x86_64-apple-darwin
+            bundles: app,dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf rpm xdg-utils
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: ${{ matrix.target }}
+
+      - name: Install npm packages
+        run: npm ci
+
+      - name: Cache Node.js runtime download
+        uses: actions/cache@v4
+        with:
+          path: node_modules/.cache/waveroom-node
+          key: node-runtime-${{ matrix.target }}-${{ hashFiles('scripts/fetch-node.mjs') }}
+
+      # Strict: a failed download or checksum mismatch fails the release.
+      - name: Fetch the bundled Node.js runtime
+        run: npm run fetch:node -- --target ${{ matrix.target }}
+
+      # Only export the Apple variables that are set: an empty APPLE_CERTIFICATE would make the
+      # bundler try to import it and fail.
+      - name: macOS signing secrets (optional)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [ -n "${!v}" ]; then echo "$v=${!v}" >> "$GITHUB_ENV"; fi
+          done
+          if [ -z "$APPLE_CERTIFICATE" ]; then echo "::notice::No Apple certificate secret: the macOS app is ad-hoc signed (not notarized)."; fi
+
+      # Updater signing is optional. With the key, the bundler also emits the signed update
+      # artifacts (.app.tar.gz, setup.exe/.msi, .AppImage, .rpm + .sig) and the public key is
+      # baked into the app so it can verify them.
+      - name: Updater signing (optional)
+        shell: bash
+        env:
+          HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY || vars.TAURI_UPDATER_PUBKEY }}
+        run: |
+          if [ "$HAS_KEY" != "true" ]; then
+            echo "::notice::No TAURI_SIGNING_PRIVATE_KEY secret: updates are unsigned and the app links to the GitHub Release page."
+            exit 0
+          fi
+          node -e '
+            const fs = require("fs");
+            const p = "src-tauri/tauri.conf.json";
+            const c = JSON.parse(fs.readFileSync(p, "utf8"));
+            const pubkey = (c.plugins.updater.pubkey || process.env.UPDATER_PUBKEY || "").trim();
+            if (!pubkey) {
+              console.error("::error::TAURI_SIGNING_PRIVATE_KEY is set but there is no public key. Add TAURI_UPDATER_PUBKEY as a repository secret or variable.");
+              process.exit(1);
+            }
+            c.plugins.updater.pubkey = pubkey;
+            c.bundle.createUpdaterArtifacts = true;
+            fs.writeFileSync(p, JSON.stringify(c, null, 2));
+          '
+
+      - name: Build and upload installers
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+          # latest.json is written once by the publish job from every platform's assets, so
+          # parallel jobs can't race on it.
+          includeUpdaterJson: false
+
+  publish:
+    needs: [create-release, desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The manifest the in-app updater reads. Keys follow Tauri's {os}-{arch}-{installer} lookup
+      # (then {os}-{arch}), so each install type updates with its own format.
+      - name: Generate and upload latest.json
+        uses: actions/github-script@v7
+        env:
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+        with:
+          script: |
+            const fs = require('fs');
+            const { owner, repo } = context.repo;
+            const release_id = Number(process.env.RELEASE_ID);
+            const { data: release } = await github.rest.repos.getRelease({ owner, repo, release_id });
+            const assets = await github.paginate(github.rest.repos.listReleaseAssets, { owner, repo, release_id, per_page: 100 });
+            const byName = new Map(assets.map((a) => [a.name, a]));
+
+            // The version the binaries were built with (tauri.conf.json reads it from package.json).
+            const version = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
+            const tagVersion = release.tag_name.replace(/^v/, '');
+            if (tagVersion !== version) core.warning(`Tag ${release.tag_name} doesn't match package.json version ${version}; latest.json uses ${version}.`);
+
+            const arch = (name) => (/(aarch64|arm64)/i.test(name) ? 'aarch64' : 'x86_64');
+            const keysFor = (name) => {
+              if (name.endsWith('-setup.exe')) return [`windows-${arch(name)}-nsis`, `windows-${arch(name)}`];
+              if (name.endsWith('.msi')) return [`windows-${arch(name)}-msi`];
+              if (name.endsWith('.app.tar.gz')) return [`darwin-${arch(name)}-app`, `darwin-${arch(name)}`];
+              if (name.endsWith('.AppImage')) return [`linux-${arch(name)}-appimage`, `linux-${arch(name)}`];
+              if (name.endsWith('.rpm')) return [`linux-${arch(name)}-rpm`];
+              return [];
+            };
+            const readSig = async (asset) => {
+              const { data } = await github.rest.repos.getReleaseAsset({ owner, repo, asset_id: asset.id, headers: { accept: 'application/octet-stream' } });
+              return Buffer.from(data).toString('utf8').trim();
+            };
+
+            const signed = {};
+            const unsigned = {};
+            for (const asset of assets) {
+              const keys = keysFor(asset.name);
+              if (!keys.length) continue;
+              const url = `https://github.com/${owner}/${repo}/releases/download/${encodeURIComponent(release.tag_name)}/${encodeURIComponent(asset.name)}`;
+              const sig = byName.get(`${asset.name}.sig`);
+              const target = sig ? signed : unsigned;
+              const signature = sig ? await readSig(sig) : '';
+              for (const key of keys) target[key] = { url, signature };
+            }
+
+            // Signed manifests install in-app. Unsigned ones still announce the version, and the
+            // app opens the release page instead.
+            const isSigned = Object.keys(signed).length > 0;
+            const manifest = {
+              version,
+              notes: `WaveRoom ${version}. Release notes: https://github.com/${owner}/${repo}/releases/tag/${encodeURIComponent(release.tag_name)}`,
+              pub_date: new Date().toISOString(),
+              signed: isSigned,
+              platforms: isSigned ? signed : unsigned,
+            };
+            if (!Object.keys(manifest.platforms).length) {
+              core.warning('No desktop installers found on the release; skipping latest.json.');
+              return;
+            }
+            core.info(JSON.stringify(manifest, null, 2));
+            if (!isSigned) core.notice('latest.json is unsigned: the app will open the GitHub Release page instead of installing in-app.');
+
+            const existing = byName.get('latest.json');
+            if (existing) await github.rest.repos.deleteReleaseAsset({ owner, repo, asset_id: existing.id });
+            await github.rest.repos.uploadReleaseAsset({
+              owner,
+              repo,
+              release_id,
+              name: 'latest.json',
+              data: JSON.stringify(manifest, null, 2),
+              headers: { 'content-type': 'application/json' },
+            });
+
+      - name: Publish the release
+        uses: actions/github-script@v7
+        env:
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+        with:
+          script: |
+            await github.rest.repos.updateRelease({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              release_id: Number(process.env.RELEASE_ID),
+              draft: false,
+            });
