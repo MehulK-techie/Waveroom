@@ -1,21 +1,36 @@
 {
   "name": "waveroom",
-  "version": "6.0.0",
-  "description": "Multipurpose local & remote watch party, lossless audio streamer, video call room, collaborative queue, and headset media controller.",
+  "version": "6.1.0",
+  "description": "Multipurpose local & remote watch party, lossless audio streamer, video call room, collaborative queue, and headset media controller. Ships as a Tauri v2 desktop app.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "firewall:win": "powershell -ExecutionPolicy Bypass -File scripts/setup-firewall.ps1",
-    "test": "node test/resilience.js"
+    "test": "node test/resilience.js && node test/host-controls.js",
+    "build": "node scripts/build-server.mjs",
+    "test:bundle": "node scripts/build-server.mjs && node -e \"process.env.WAVEROOM_SERVER=require('path').resolve('build/server/server.cjs');require('./test/host-controls.js')\"",
+    "fetch:node": "node scripts/fetch-node.mjs",
+    "tauri": "tauri",
+    "desktop:dev": "node scripts/fetch-node.mjs --optional && tauri dev",
+    "desktop:build": "node scripts/fetch-node.mjs && tauri build",
+    "icons": "tauri icon public/icon.svg",
+    "firewall:win": "powershell -ExecutionPolicy Bypass -File scripts/setup-firewall.ps1"
   },
   "dependencies": {
     "express": "4.21.2",
     "qrcode": "1.5.4",
     "selfsigned": "2.4.1",
-    "ws": "8.18.0"
+    "ws": "8.18.0",
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1"
   },
   "engines": {
     "node": ">=18.0.0"
+  },
+  "author": "Mehul Kumar",
+  "license": "MIT",
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
+    "esbuild": "^0.28.2"
   }
 }

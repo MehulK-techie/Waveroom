@@ -1,0 +1,46 @@
+[package]
+name = "waveroom"
+version = "6.1.0"
+description = "WaveRoom desktop: watch parties, lossless audio, video calls and a synced Music Jam, with the room server built in"
+authors = ["Mehul Kumar"]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/MehulK-techie/Waveroom"
+rust-version = "1.77.2"
+
+[lib]
+name = "waveroom_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+tauri-plugin-fs = "2"
+serde_json = "1"
+
+# Desktop-only plugins: 1-click updates, relaunch after an update, and a single app instance
+# (a second double-click focuses the open window instead of starting a second server).
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
+tauri-plugin-single-instance = "2"
+
+# Linux: grant camera / microphone / screen-capture requests in WebKitGTK, which denies them by default.
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "2.0", features = ["v2_38"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

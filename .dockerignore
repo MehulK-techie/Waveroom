@@ -7,3 +7,7 @@ npm-debug.log*
 certs
 .git
 .github
+# Desktop app sources and build output
+src-tauri
+build
+desktop

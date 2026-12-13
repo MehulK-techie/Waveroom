@@ -17,7 +17,15 @@ const HTTPS_PORT = Number(process.env.PORT || 3443);
 const HTTP_PORT = Number(process.env.HTTP_PORT || 3000);
 const CLOUD_MODE = String(process.env.CLOUD_MODE || 'false').toLowerCase() === 'true';
 
-const CERTS_DIR = path.join(__dirname, 'certs');
+// Desktop builds run the server from a read-only install folder, so certificates go to a
+// writable per-user data directory when WAVEROOM_DATA_DIR is set.
+const DATA_DIR = process.env.WAVEROOM_DATA_DIR || __dirname;
+const CERTS_DIR = path.join(DATA_DIR, 'certs');
+// Optional public relay / tunnel URL (e.g. a Cloudflare Tunnel) shown in the Share Room pill.
+const PUBLIC_URL = String(process.env.WAVEROOM_PUBLIC_URL || '').trim().replace(/\/+$/, '');
+const APP_VERSION = (() => {
+  try { return require('./package.json').version; } catch { return process.env.WAVEROOM_VERSION || 'dev'; }
+})();
 const KEY_PATH = path.join(CERTS_DIR, 'key.pem');
 const CERT_PATH = path.join(CERTS_DIR, 'cert.pem');
 const UPLOADS_ROOT = path.join(os.tmpdir(), 'waveroom-uploads');
@@ -67,7 +75,7 @@ function ensureCerts(lanIps) {
       `openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 365 ` +
       `-keyout "${KEY_PATH}" -out "${CERT_PATH}" ` +
       `-subj "/CN=WaveRoom Local" -addext "subjectAltName=${sanEntries}"`,
-      { stdio: 'ignore' }
+      { stdio: 'ignore', windowsHide: true }
     );
     fs.writeFileSync(stampPath, currentStamp);
     return { key: fs.readFileSync(KEY_PATH), cert: fs.readFileSync(CERT_PATH) };
@@ -133,6 +141,16 @@ const app = express();
 app.use((_req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
   next();
+});
+app.get('/health', (_req, res) => {
+  res.json({ ok: true, app: 'waveroom', version: APP_VERSION, rooms: rooms.size, cloudMode: CLOUD_MODE });
+});
+// The desktop app's UI reports once which native features it found (goes to server.log for support).
+app.get('/api/desktop-hello', (req, res) => {
+  if (process.env.WAVEROOM_DESKTOP === '1') {
+    console.log(`[desktop] UI loaded: native=${String(req.query.native || '').slice(0, 200)}`);
+  }
+  res.json({ ok: true });
 });
 app.use(express.static(path.join(__dirname, 'public')));
 app.use('/media', express.static(UPLOADS_ROOT));
@@ -201,6 +219,9 @@ app.get('/api/server-info', async (req, res) => {
     lanUrl: lanHttpsUrl,
     lanHttpUrl,
     qrDataUrl,
+    publicUrl: PUBLIC_URL ? `${PUBLIC_URL}${roomCode ? `/?room=${roomCode}` : ''}` : '',
+    desktop: process.env.WAVEROOM_DESKTOP === '1',
+    version: APP_VERSION,
     platform: mediaBridge.PLATFORM,
     cloudMode: CLOUD_MODE
   });
@@ -273,6 +294,54 @@ function sendJSON(ws, obj) {
   }
 }
 
+const CHAT_LIMIT = 300;
+const CHAT_REACTIONS = ['+1', 'bug', 'ship', 'fire'];
+const newId = () => crypto.randomBytes(5).toString('hex');
+
+// Host = room creator. Co-hosts are promoted by the host and share every moderation power except
+// promoting/demoting co-hosts, and they can't act on the host or on each other.
+const isMod = (peer) => Boolean(peer && (peer.isHost || peer.isCoHost));
+function canModerate(actor, target) {
+  if (!actor || !target || actor.id === target.id) return false;
+  if (actor.isHost) return true;
+  return Boolean(actor.isCoHost && !target.isHost && !target.isCoHost);
+}
+
+function makePeer(id, name, ws, isHost = false) {
+  return {
+    id, name, ws, isHost, isCoHost: false, isDj: isHost,
+    camOn: false, micOn: false, handRaised: false, handRaisedAt: 0,
+    pingMs: 0, pocketMode: false, lipSyncMs: 0
+  };
+}
+
+// Stops whatever the given peer is presenting (screen, local file, lossless audio). Queue playback
+// (YouTube / uploaded tracks) belongs to the room, so it is left alone.
+function endPresentation(room, peerId) {
+  if (room.presenterId !== peerId) return false;
+  if (room.streamMode === 'idle' || room.streamMode === 'youtube' || room.streamMode === 'cloud-media') return false;
+  room.streamMode = 'idle';
+  room.pcmActive = false;
+  room.presenterId = room.hostId;
+  broadcastToRoom(room, { type: 'stream-stopped' });
+  return true;
+}
+
+function publicPolls(room) {
+  return room.polls.map((p) => ({ ...p, options: p.options.map((o) => ({ text: o.text, votes: [...o.votes] })) }));
+}
+
+function sendRoomExtras(ws, room) {
+  sendJSON(ws, {
+    type: 'room-extras',
+    chat: room.chat,
+    polls: publicPolls(room),
+    notes: room.notes,
+    notesBy: room.notesBy,
+    decisions: room.decisions
+  });
+}
+
 function broadcastRoomState(room) {
   const peersList = [];
   for (const peer of room.peers.values()) {
@@ -280,11 +349,14 @@ function broadcastRoomState(room) {
       id: peer.id,
       name: peer.name,
       isHost: peer.isHost,
+      isCoHost: peer.isCoHost,
       isDj: peer.isDj,
       isPresenter: peer.id === room.presenterId,
       camOn: peer.camOn,
       micOn: peer.micOn,
       handRaised: peer.handRaised,
+      handRaisedAt: peer.handRaisedAt,
+      recording: Boolean(peer.recording),
       pingMs: peer.pingMs,
       pocketMode: peer.pocketMode,
       lipSyncMs: peer.lipSyncMs
@@ -300,6 +372,11 @@ function broadcastRoomState(room) {
     allowAllDj: room.allowAllDj,
     allowGuestQueue: room.allowGuestQueue,
     allowGuestShare: room.allowGuestShare,
+    locked: room.locked,
+    waitingRoom: room.waitingRoom,
+    allowUnmute: room.allowUnmute,
+    allowChat: room.allowChat,
+    spotlightId: room.spotlightId,
     streamMode: room.streamMode,
     pcmActive: room.pcmActive,
     sampleRate: room.sampleRate,
@@ -309,7 +386,10 @@ function broadcastRoomState(room) {
     queue: room.queue,
     peers: peersList
   };
-  for (const peer of room.peers.values()) sendJSON(peer.ws, payload);
+  // Only hosts and co-hosts see who is knocking in the waiting room.
+  const waiting = [...room.waiting.values()].map((w) => ({ id: w.id, name: w.name, since: w.since }));
+  const modPayload = { ...payload, waiting };
+  for (const peer of room.peers.values()) sendJSON(peer.ws, isMod(peer) ? modPayload : payload);
 }
 
 function broadcastToRoom(room, obj, excludeId = null) {
@@ -390,6 +470,34 @@ function attachSocketHandlers(wssInstance) {
     const peerId = crypto.randomBytes(6).toString('hex');
     let activeRoom = null;
     let selfPeer = null;
+    let waitingIn = null; // room whose waiting room this socket is sitting in
+
+    // Joins `room` as a regular participant (directly, or once a host admits us from the waiting room).
+    function enterRoom(room, name) {
+      waitingIn = null;
+      selfPeer = makePeer(peerId, name, ws, false);
+      room.peers.set(peerId, selfPeer);
+      activeRoom = room;
+      const code = room.code;
+
+      sendJSON(ws, { type: 'room-joined', roomCode: code, peerId, hostId: room.hostId });
+      sendRoomExtras(ws, room);
+      broadcastRoomState(room);
+
+      if (room.activeQueueItem && (room.streamMode === 'youtube' || room.streamMode === 'cloud-media')) {
+        const elapsed = room.queuePlayback.paused
+          ? room.queuePlayback.positionSec
+          : room.queuePlayback.positionSec + (Date.now() - room.queuePlayback.updatedAt) / 1000;
+        sendJSON(ws, {
+          type: 'queue-play',
+          item: room.activeQueueItem,
+          playback: { paused: room.queuePlayback.paused, positionSec: elapsed, updatedAt: Date.now() }
+        });
+      }
+
+      // Notify all existing peers so both Presenter (for screen stream) and Call peers connect cleanly
+      broadcastToRoom(room, { type: 'peer-joined', peerId, name: selfPeer.name }, peerId);
+    }
 
     sendJSON(ws, { type: 'welcome', peerId, platform: mediaBridge.PLATFORM });
     ws.waveAlive = true;
@@ -450,13 +558,12 @@ function attachSocketHandlers(wssInstance) {
               }
             }
             existing.hostId = peerId;
-            selfPeer = {
-              id: peerId, name: (msg.name || (old && old.name) || 'Host').slice(0, 24), isHost: true, isDj: true,
-              camOn: false, micOn: false, handRaised: false, pingMs: 0, pocketMode: false, lipSyncMs: 0, ws
-            };
+            selfPeer = makePeer(peerId, (msg.name || (old && old.name) || 'Host').slice(0, 24), ws, true);
+            if (existing.spotlightId === existing.hostId) existing.spotlightId = peerId;
             existing.peers.set(peerId, selfPeer);
             activeRoom = existing;
             sendJSON(ws, { type: 'room-created', roomCode: existing.code, peerId, hostKey: existing.hostKey, resumed: true });
+            sendRoomExtras(ws, existing);
             broadcastToRoom(existing, { type: 'toast', text: 'Host reconnected' }, peerId);
             broadcastRoomState(existing);
             break;
@@ -476,6 +583,17 @@ function attachSocketHandlers(wssInstance) {
             allowAllDj: false,
             allowGuestQueue: true,
             allowGuestShare: true,
+            locked: false,
+            waitingRoom: false,
+            allowUnmute: true,
+            allowChat: true,
+            spotlightId: null,
+            waiting: new Map(),
+            chat: [],
+            polls: [],
+            notes: '',
+            notesBy: '',
+            decisions: [],
             streamMode: 'idle',
             pcmActive: false,
             sampleRate: 48000,
@@ -485,19 +603,7 @@ function attachSocketHandlers(wssInstance) {
             queue: [],
             peers: new Map()
           };
-          selfPeer = {
-            id: peerId,
-            name: hostName,
-            isHost: true,
-            isDj: true,
-            camOn: false,
-            micOn: false,
-            handRaised: false,
-            pingMs: 0,
-            pocketMode: false,
-            lipSyncMs: 0,
-            ws
-          };
+          selfPeer = makePeer(peerId, hostName, ws, true);
           room.peers.set(peerId, selfPeer);
           rooms.set(code, room);
           activeRoom = room;
@@ -508,44 +614,29 @@ function attachSocketHandlers(wssInstance) {
         }
 
         case 'join-room': {
+          if (activeRoom || waitingIn) return;
           const code = (msg.roomCode || '').toUpperCase().trim();
           const room = rooms.get(code);
           if (!room) {
             sendJSON(ws, { type: 'error', message: `Room ${code} was not found.` });
             return;
           }
-          selfPeer = {
-            id: peerId,
-            name: (msg.name || `Guest-${peerId.slice(0, 3).toUpperCase()}`).slice(0, 24),
-            isHost: false,
-            isDj: false,
-            camOn: false,
-            micOn: false,
-            handRaised: false,
-            pingMs: 0,
-            pocketMode: false,
-            lipSyncMs: 0,
-            ws
-          };
-          room.peers.set(peerId, selfPeer);
-          activeRoom = room;
-
-          sendJSON(ws, { type: 'room-joined', roomCode: code, peerId, hostId: room.hostId });
-          broadcastRoomState(room);
-
-          if (room.activeQueueItem && (room.streamMode === 'youtube' || room.streamMode === 'cloud-media')) {
-            const elapsed = room.queuePlayback.paused
-              ? room.queuePlayback.positionSec
-              : room.queuePlayback.positionSec + (Date.now() - room.queuePlayback.updatedAt) / 1000;
-            sendJSON(ws, {
-              type: 'queue-play',
-              item: room.activeQueueItem,
-              playback: { paused: room.queuePlayback.paused, positionSec: elapsed, updatedAt: Date.now() }
-            });
+          const name = (String(msg.name || '').trim() || `Guest-${peerId.slice(0, 3).toUpperCase()}`).slice(0, 24);
+          if (room.locked) {
+            sendJSON(ws, { type: 'error', message: 'This room is locked by the host.' });
+            return;
           }
-
-          // Notify all existing peers so both Presenter (for screen stream) and Call peers connect cleanly
-          broadcastToRoom(room, { type: 'peer-joined', peerId, name: selfPeer.name }, peerId);
+          if (room.waitingRoom) {
+            waitingIn = room;
+            room.waiting.set(peerId, { id: peerId, name, ws, since: Date.now(), admit: () => enterRoom(room, name) });
+            sendJSON(ws, { type: 'waiting', roomCode: code, roomTitle: room.roomTitle });
+            for (const p of room.peers.values()) {
+              if (isMod(p)) sendJSON(p.ws, { type: 'knock', peerId, name });
+            }
+            broadcastRoomState(room);
+            return;
+          }
+          enterRoom(room, name);
           break;
         }
 
@@ -574,8 +665,11 @@ function attachSocketHandlers(wssInstance) {
 
         case 'stream-status': {
           if (!activeRoom || !selfPeer) return;
-          const canPresent = selfPeer.isHost || activeRoom.allowGuestShare || selfPeer.isDj;
-          if (!canPresent) return;
+          const canPresent = isMod(selfPeer) || activeRoom.allowGuestShare || selfPeer.isDj;
+          if (!canPresent) {
+            if (msg.streamMode && msg.streamMode !== 'idle') sendJSON(ws, { type: 'force-stop-share', reason: 'The host has turned off screen sharing for participants.' });
+            return;
+          }
 
           const wasActive = activeRoom.streamMode !== 'idle';
           if (typeof msg.streamMode === 'string') {
@@ -601,14 +695,24 @@ function attachSocketHandlers(wssInstance) {
         case 'media-presence': {
           if (!activeRoom || !selfPeer) return;
           if (typeof msg.camOn === 'boolean') selfPeer.camOn = msg.camOn;
-          if (typeof msg.micOn === 'boolean') selfPeer.micOn = msg.micOn;
+          if (typeof msg.micOn === 'boolean') {
+            if (msg.micOn && !selfPeer.micOn && !activeRoom.allowUnmute && !isMod(selfPeer)) {
+              // "Allow participants to unmute" is off: a muted participant stays muted.
+              sendJSON(ws, { type: 'force-mute', reason: 'The host has turned off unmuting for participants.' });
+            } else {
+              selfPeer.micOn = msg.micOn;
+            }
+          }
           broadcastRoomState(activeRoom);
           break;
         }
 
         case 'raise-hand': {
           if (!activeRoom || !selfPeer) return;
-          selfPeer.handRaised = Boolean(msg.raised);
+          const raised = Boolean(msg.raised);
+          if (raised && !selfPeer.handRaised) selfPeer.handRaisedAt = Date.now();
+          if (!raised) selfPeer.handRaisedAt = 0;
+          selfPeer.handRaised = raised;
           if (selfPeer.handRaised) {
             broadcastToRoom(activeRoom, { type: 'toast', text: `${selfPeer.name} raised hand` });
           }
@@ -617,14 +721,14 @@ function attachSocketHandlers(wssInstance) {
         }
 
         case 'mute-all': {
-          if (!activeRoom || !selfPeer?.isHost) return;
+          if (!activeRoom || !isMod(selfPeer)) return;
           for (const peer of activeRoom.peers.values()) {
-            if (!peer.isHost) {
+            if (peer.id !== peerId && !peer.isHost) {
               peer.micOn = false;
-              sendJSON(peer.ws, { type: 'force-mute' });
+              sendJSON(peer.ws, { type: 'force-mute', by: selfPeer.name });
             }
           }
-          broadcastToRoom(activeRoom, { type: 'toast', text: 'Host muted all microphones' });
+          broadcastToRoom(activeRoom, { type: 'toast', text: `${selfPeer.name} muted everyone` });
           broadcastRoomState(activeRoom);
           break;
         }
@@ -637,7 +741,7 @@ function attachSocketHandlers(wssInstance) {
         }
 
         case 'toggle-guest-share': {
-          if (!activeRoom || !selfPeer?.isHost) return;
+          if (!activeRoom || !isMod(selfPeer)) return;
           activeRoom.allowGuestShare = Boolean(msg.enabled);
           broadcastToRoom(activeRoom, {
             type: 'toast',
@@ -650,8 +754,8 @@ function attachSocketHandlers(wssInstance) {
         // -------------------- Collaborative Queue Actions --------------------
         case 'queue-add': {
           if (!activeRoom || !selfPeer) return;
-          if (!selfPeer.isHost && !activeRoom.allowGuestQueue) {
-            sendJSON(ws, { type: 'toast', text: 'Host has locked the queue' });
+          if (!isMod(selfPeer) && !activeRoom.allowGuestQueue) {
+            sendJSON(ws, { type: 'toast', text: 'The host has turned off Music Jam for participants' });
             return;
           }
           const raw = String(msg.query || '').trim().slice(0, 300);
@@ -722,7 +826,7 @@ function attachSocketHandlers(wssInstance) {
 
         case 'queue-play-now': {
           if (!activeRoom || !selfPeer) return;
-          const allowed = selfPeer.isHost || selfPeer.isDj || activeRoom.allowAllDj;
+          const allowed = isMod(selfPeer) || selfPeer.isDj || activeRoom.allowAllDj;
           if (!allowed) {
             sendJSON(ws, { type: 'toast', text: 'Ask host for playback control' });
             return;
@@ -736,7 +840,7 @@ function attachSocketHandlers(wssInstance) {
           const idx = activeRoom.queue.findIndex((q) => q.id === msg.itemId);
           if (idx === -1) return;
           const item = activeRoom.queue[idx];
-          if (!selfPeer.isHost && item.addedBy !== selfPeer.name) return;
+          if (!isMod(selfPeer) && item.addedBy !== selfPeer.name) return;
           activeRoom.queue.splice(idx, 1);
           broadcastRoomState(activeRoom);
           break;
@@ -765,7 +869,7 @@ function attachSocketHandlers(wssInstance) {
         }
 
         case 'toggle-guest-queue': {
-          if (!activeRoom || !selfPeer?.isHost) return;
+          if (!activeRoom || !isMod(selfPeer)) return;
           activeRoom.allowGuestQueue = Boolean(msg.enabled);
           broadcastToRoom(activeRoom, {
             type: 'toast',
@@ -776,7 +880,7 @@ function attachSocketHandlers(wssInstance) {
         }
 
         case 'toggle-dj': {
-          if (!activeRoom || !selfPeer?.isHost) return;
+          if (!activeRoom || !isMod(selfPeer)) return;
           if (msg.targetId === 'ALL') {
             activeRoom.allowAllDj = Boolean(msg.enabled);
             broadcastToRoom(activeRoom, {
@@ -785,7 +889,7 @@ function attachSocketHandlers(wssInstance) {
             });
           } else {
             const target = activeRoom.peers.get(msg.targetId);
-            if (target && !target.isHost) {
+            if (target && !target.isHost && canModerate(selfPeer, target)) {
               target.isDj = Boolean(msg.enabled);
               broadcastToRoom(activeRoom, {
                 type: 'toast',
@@ -866,16 +970,227 @@ function attachSocketHandlers(wssInstance) {
 
         case 'chat': {
           if (!activeRoom || !selfPeer) return;
-          const text = String(msg.text || '').trim().slice(0, 240);
+          if (!activeRoom.allowChat && !isMod(selfPeer)) {
+            sendJSON(ws, { type: 'toast', text: 'The host has turned off chat' });
+            return;
+          }
+          const text = String(msg.text || '').replace(/\r\n?/g, '\n').trim().slice(0, 2000);
           if (!text) return;
-          broadcastToRoom(activeRoom, {
-            type: 'chat',
+          const replyTo = msg.replyTo && activeRoom.chat.some((m) => m.id === msg.replyTo) ? msg.replyTo : null;
+          const entry = {
+            id: newId(),
             fromId: peerId,
             fromName: selfPeer.name,
             isHost: selfPeer.isHost,
+            isCoHost: selfPeer.isCoHost,
             text,
-            ts: Date.now()
+            ts: Date.now(),
+            replyTo,
+            reactions: {}
+          };
+          activeRoom.chat.push(entry);
+          if (activeRoom.chat.length > CHAT_LIMIT) activeRoom.chat.splice(0, activeRoom.chat.length - CHAT_LIMIT);
+          broadcastToRoom(activeRoom, { type: 'chat', message: entry });
+          break;
+        }
+
+        case 'chat-react': {
+          if (!activeRoom || !selfPeer) return;
+          const entry = activeRoom.chat.find((m) => m.id === msg.messageId);
+          const reaction = String(msg.reaction || '');
+          if (!entry || !CHAT_REACTIONS.includes(reaction)) return;
+          const list = entry.reactions[reaction] || (entry.reactions[reaction] = []);
+          const idx = list.indexOf(selfPeer.name);
+          if (idx === -1) list.push(selfPeer.name); else list.splice(idx, 1);
+          if (!list.length) delete entry.reactions[reaction];
+          broadcastToRoom(activeRoom, { type: 'chat-update', message: entry });
+          break;
+        }
+
+        // -------------------- Live quick polls --------------------
+        case 'poll-create': {
+          if (!activeRoom || !selfPeer) return;
+          if (!activeRoom.allowChat && !isMod(selfPeer)) return;
+          const question = String(msg.question || '').trim().slice(0, 140);
+          const options = (Array.isArray(msg.options) ? msg.options : [])
+            .map((o) => String(o || '').trim().slice(0, 60)).filter(Boolean).slice(0, 6);
+          if (!question || options.length < 2) {
+            sendJSON(ws, { type: 'toast', text: 'A poll needs a question and at least two options' });
+            return;
+          }
+          activeRoom.polls.push({
+            id: newId(), question, by: selfPeer.name, byId: peerId, ts: Date.now(), closed: false,
+            options: options.map((text) => ({ text, votes: [] }))
           });
+          if (activeRoom.polls.length > 20) activeRoom.polls.shift();
+          broadcastToRoom(activeRoom, { type: 'polls', polls: publicPolls(activeRoom) });
+          broadcastToRoom(activeRoom, { type: 'toast', text: `${selfPeer.name} started a poll` }, peerId);
+          break;
+        }
+
+        case 'poll-vote': {
+          if (!activeRoom || !selfPeer) return;
+          const poll = activeRoom.polls.find((p) => p.id === msg.pollId);
+          const choice = Number(msg.option);
+          if (!poll || poll.closed || !Number.isInteger(choice) || !poll.options[choice]) return;
+          const already = poll.options[choice].votes.includes(selfPeer.name);
+          for (const o of poll.options) o.votes = o.votes.filter((n) => n !== selfPeer.name);
+          if (!already) poll.options[choice].votes.push(selfPeer.name);
+          broadcastToRoom(activeRoom, { type: 'polls', polls: publicPolls(activeRoom) });
+          break;
+        }
+
+        case 'poll-close': {
+          if (!activeRoom || !selfPeer) return;
+          const poll = activeRoom.polls.find((p) => p.id === msg.pollId);
+          if (!poll || (!isMod(selfPeer) && poll.by !== selfPeer.name)) return;
+          poll.closed = true;
+          broadcastToRoom(activeRoom, { type: 'polls', polls: publicPolls(activeRoom) });
+          break;
+        }
+
+        // -------------------- Shared call notes & decisions --------------------
+        case 'notes-update': {
+          if (!activeRoom || !selfPeer) return;
+          if (!activeRoom.allowChat && !isMod(selfPeer)) return;
+          activeRoom.notes = String(msg.text || '').slice(0, 20000);
+          activeRoom.notesBy = selfPeer.name;
+          broadcastToRoom(activeRoom, { type: 'notes', notes: activeRoom.notes, by: selfPeer.name }, peerId);
+          break;
+        }
+
+        case 'decision-add': {
+          if (!activeRoom || !selfPeer) return;
+          if (!activeRoom.allowChat && !isMod(selfPeer)) return;
+          const text = String(msg.text || '').trim().slice(0, 280);
+          if (!text) return;
+          activeRoom.decisions.push({ id: newId(), text, by: selfPeer.name, ts: Date.now() });
+          if (activeRoom.decisions.length > 100) activeRoom.decisions.shift();
+          broadcastToRoom(activeRoom, { type: 'decisions', decisions: activeRoom.decisions });
+          break;
+        }
+
+        case 'decision-remove': {
+          if (!activeRoom || !selfPeer) return;
+          const idx = activeRoom.decisions.findIndex((d) => d.id === msg.id);
+          if (idx === -1) return;
+          if (!isMod(selfPeer) && activeRoom.decisions[idx].by !== selfPeer.name) return;
+          activeRoom.decisions.splice(idx, 1);
+          broadcastToRoom(activeRoom, { type: 'decisions', decisions: activeRoom.decisions });
+          break;
+        }
+
+        // -------------------- Host & co-host controls (server-enforced) --------------------
+        case 'room-setting': {
+          if (!activeRoom || !isMod(selfPeer)) return;
+          const keys = {
+            locked: ['locked', 'Room locked', 'Room unlocked'],
+            waitingRoom: ['waitingRoom', 'Waiting room on', 'Waiting room off'],
+            allowUnmute: ['allowUnmute', 'Participants can unmute', 'Participants can no longer unmute'],
+            allowChat: ['allowChat', 'Chat enabled', 'Chat turned off for participants'],
+            allowScreenShare: ['allowGuestShare', 'Participants can share screen', 'Screen sharing restricted to hosts'],
+            allowMusicJam: ['allowGuestQueue', 'Music Jam open to everyone', 'Music Jam restricted to hosts']
+          };
+          const def = keys[msg.key];
+          if (!def) return;
+          const value = Boolean(msg.value);
+          activeRoom[def[0]] = value;
+          if (msg.key === 'waitingRoom' && !value) {
+            // Turning the waiting room off lets everyone who is waiting in.
+            for (const w of [...activeRoom.waiting.values()]) { activeRoom.waiting.delete(w.id); w.admit(); }
+          }
+          broadcastToRoom(activeRoom, { type: 'toast', text: value ? def[1] : def[2] });
+          broadcastRoomState(activeRoom);
+          break;
+        }
+
+        case 'admit':
+        case 'deny':
+        case 'admit-all': {
+          if (!activeRoom || !isMod(selfPeer)) return;
+          const ids = msg.type === 'admit-all' ? [...activeRoom.waiting.keys()] : [msg.peerId];
+          for (const id of ids) {
+            const w = activeRoom.waiting.get(id);
+            if (!w) continue;
+            activeRoom.waiting.delete(id);
+            if (msg.type === 'deny') {
+              sendJSON(w.ws, { type: 'denied', message: 'The host did not let you in.' });
+              setTimeout(() => { try { w.ws.close(4003, 'denied'); } catch {} }, 100);
+            } else {
+              w.admit();
+            }
+          }
+          broadcastRoomState(activeRoom);
+          break;
+        }
+
+        case 'mod-action': {
+          if (!activeRoom || !selfPeer) return;
+          const target = activeRoom.peers.get(msg.targetId);
+          if (!canModerate(selfPeer, target)) return;
+          const by = selfPeer.name;
+          switch (msg.action) {
+            case 'mute':
+              target.micOn = false;
+              sendJSON(target.ws, { type: 'force-mute', by });
+              break;
+            case 'cam-off':
+              target.camOn = false;
+              sendJSON(target.ws, { type: 'force-cam-off', by });
+              break;
+            case 'stop-share':
+              endPresentation(activeRoom, target.id);
+              sendJSON(target.ws, { type: 'force-stop-share', by });
+              break;
+            case 'lower-hand':
+              target.handRaised = false;
+              target.handRaisedAt = 0;
+              sendJSON(target.ws, { type: 'hand-lowered', by });
+              break;
+            case 'cohost':
+              if (!selfPeer.isHost) return;
+              target.isCoHost = Boolean(msg.enabled);
+              broadcastToRoom(activeRoom, { type: 'toast', text: target.isCoHost ? `${target.name} is now a co-host` : `${target.name} is no longer a co-host` });
+              break;
+            case 'remove':
+              sendJSON(target.ws, { type: 'removed', message: `${by} removed you from the room.` });
+              setTimeout(() => { try { target.ws.close(4001, 'removed'); } catch {} }, 100);
+              broadcastToRoom(activeRoom, { type: 'toast', text: `${target.name} was removed` }, target.id);
+              break;
+            default:
+              return;
+          }
+          broadcastRoomState(activeRoom);
+          break;
+        }
+
+        case 'spotlight': {
+          if (!activeRoom || !isMod(selfPeer)) return;
+          const target = msg.targetId ? activeRoom.peers.get(msg.targetId) : null;
+          if (msg.targetId && !target) return;
+          activeRoom.spotlightId = target ? target.id : null;
+          broadcastToRoom(activeRoom, { type: 'toast', text: target ? `Spotlight: ${target.name}` : 'Spotlight cleared' });
+          broadcastRoomState(activeRoom);
+          break;
+        }
+
+        case 'recording': {
+          // Local recordings stay on the recorder's device; everyone is told a recording is running.
+          if (!activeRoom || !selfPeer) return;
+          const active = Boolean(msg.active);
+          if (active === Boolean(selfPeer.recording)) return;
+          selfPeer.recording = active;
+          broadcastToRoom(activeRoom, { type: 'toast', text: `${selfPeer.name} ${active ? 'started' : 'stopped'} recording` }, peerId);
+          broadcastRoomState(activeRoom);
+          break;
+        }
+
+        case 'lower-all-hands': {
+          if (!activeRoom || !isMod(selfPeer)) return;
+          for (const p of activeRoom.peers.values()) {
+            if (p.handRaised) { p.handRaised = false; p.handRaisedAt = 0; sendJSON(p.ws, { type: 'hand-lowered', by: selfPeer.name }); }
+          }
+          broadcastRoomState(activeRoom);
           break;
         }
 
@@ -912,7 +1227,13 @@ function attachSocketHandlers(wssInstance) {
     });
 
     ws.on('close', () => {
+      if (waitingIn && waitingIn.waiting.has(peerId)) {
+        waitingIn.waiting.delete(peerId);
+        if (rooms.get(waitingIn.code) === waitingIn) broadcastRoomState(waitingIn);
+        waitingIn = null;
+      }
       if (!activeRoom || !selfPeer) return;
+      if (activeRoom.spotlightId === peerId && !selfPeer.isHost) activeRoom.spotlightId = null;
       if (selfPeer.isHost && activeRoom.hostId !== peerId) return; // superseded by a resumed host
       activeRoom.peers.delete(peerId);
       if (selfPeer.isHost) {
@@ -966,9 +1287,18 @@ setInterval(() => {
   }
 }, 4000);
 
+// Desktop app: the Tauri shell keeps our stdin open. If the shell exits or crashes, the pipe closes
+// and the server goes with it, so no orphan Node process is left behind.
+if (process.env.WAVEROOM_EXIT_ON_STDIN_CLOSE === '1') {
+  process.stdin.on('end', () => process.exit(0));
+  process.stdin.on('error', () => process.exit(0));
+  process.stdin.resume();
+}
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(0));
+
 httpServer.on('error', (err) => {
   if (err.code === 'EADDRINUSE') {
-    console.error(`Port ${HTTP_PORT} is already in use. Run Stop-WaveRoom.bat first.`);
+    console.error(`Port ${HTTP_PORT} is already in use. Close the other WaveRoom (or run Stop-WaveRoom.bat) and try again.`);
     if (CLOUD_MODE) process.exit(1);
   }
 });
@@ -976,13 +1306,15 @@ httpServer.on('error', (err) => {
 httpServer.listen(HTTP_PORT, '0.0.0.0', async () => {
   if (CLOUD_MODE) {
     console.log(`WaveRoom Cloud running on http://0.0.0.0:${HTTP_PORT}`);
+  } else if (process.env.WAVEROOM_DESKTOP === '1') {
+    console.log(`WaveRoom desktop server listening on http://127.0.0.1:${HTTP_PORT} (LAN https port ${HTTPS_PORT})`);
   }
 });
 
 if (httpsServer) {
   httpsServer.on('error', (err) => {
     if (err.code === 'EADDRINUSE') {
-      console.error(`Port ${HTTPS_PORT} is already in use. Run Stop-WaveRoom.bat first.`);
+      console.error(`Port ${HTTPS_PORT} is already in use. Close the other WaveRoom (or run Stop-WaveRoom.bat) and try again.`);
       process.exit(1);
     }
   });
@@ -997,8 +1329,10 @@ if (httpsServer) {
     console.log(`  Phone / LAN (HTTPS): ${lanHttpsUrl}`);
     console.log(`  Phone Fallback HTTP: ${lanHttpUrl}`);
     console.log('');
-    try {
-      console.log(await QRCode.toString(lanHttpsUrl, { type: 'terminal', small: true }));
-    } catch {}
+    if (process.env.WAVEROOM_DESKTOP !== '1') {
+      try {
+        console.log(await QRCode.toString(lanHttpsUrl, { type: 'terminal', small: true }));
+      } catch {}
+    }
   });
 }
