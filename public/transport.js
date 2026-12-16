@@ -41,7 +41,7 @@ export function enhanceAudioSDP(sdp, bitrateBps = 510000) {
   return out.join('\r\n');
 }
 
-export async function tuneVideoSender(pc, { maxBitrateMbps = 12, contentHint = 'motion', maxFramerate = 0, audioBitrateKbps = 0 } = {}) {
+export async function tuneVideoSender(pc, { maxBitrateMbps = 12, contentHint = 'detail', maxFramerate = 0, audioBitrateKbps = 0 } = {}) {
   for (const sender of pc.getSenders()) {
     if (sender.track && sender.track.kind === 'audio' && audioBitrateKbps) {
       try {

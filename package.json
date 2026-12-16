@@ -6,13 +6,14 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "test": "node test/resilience.js && node test/host-controls.js",
+    "test": "node test/resilience.js && node test/host-controls.js && node test/tls.js",
     "build": "node scripts/build-server.mjs",
     "test:bundle": "node scripts/build-server.mjs && node -e \"process.env.WAVEROOM_SERVER=require('path').resolve('build/server/server.cjs');require('./test/host-controls.js')\"",
     "fetch:node": "node scripts/fetch-node.mjs",
     "tauri": "tauri",
     "desktop:dev": "node scripts/fetch-node.mjs --optional && tauri dev",
     "desktop:build": "node scripts/fetch-node.mjs && tauri build",
+    "desktop:exe": "node scripts/fetch-node.mjs && tauri build --bundles nsis",
     "icons": "tauri icon public/icon.svg",
     "firewall:win": "powershell -ExecutionPolicy Bypass -File scripts/setup-firewall.ps1"
   },
