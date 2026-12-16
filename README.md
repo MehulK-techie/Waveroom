@@ -133,7 +133,7 @@ Download the installer for your system from **[GitHub Releases](https://github.c
 1. A dark `WaveRoom` window (1280×800) opens with a short "Starting WaveRoom" screen.
 2. The app starts the room server it carries inside (a bundled Node.js runtime and the bundled server). It uses ports `3000` (HTTP) and `3443` (HTTPS for phones) and moves to the next free port if one is busy.
 3. As soon as the server answers `/health`, the window loads WaveRoom.
-4. Click the **Share room** pill in the room header to get the Wi-Fi link, QR code and HTTP fallback, and to copy a **public tunnel URL** if you set one (see [Configuration](#configuration)).
+4. Click the QR icon next to the room code for the Wi-Fi link, QR code and HTTP fallback, or click the room code to copy the invite link (tunnel address in Remote mode, Wi-Fi link in LAN mode).
 5. Closing the window stops the server. If the app is killed or crashes, the server notices its pipe to the app closed and exits too, so no stray Node process is left running.
 
 Opening the app a second time just brings the existing window to the front.
@@ -166,7 +166,7 @@ npm run desktop:build    # build installers into src-tauri/target/release/bundle
 
 1. The host picks **Same Wi-Fi (LAN)** or **Remote network**, enters a name, and clicks **Create new room**.
 2. The **pre-join green room** opens: camera preview, a live microphone level bar, and pickers for microphone, camera and speaker. Turn the mic or camera off here if you want to join quietly, then click **Start room**. A short room code appears.
-3. Guests scan the QR code or open the link from the **Share room** pill (it includes `?room=CODE`), or type the code and click **Join room**. They get the same green room, then **Join now**. Live rooms on the same server also appear in the room list.
+3. Guests scan the QR code or open the invite link (it includes `?room=CODE`), or type the code and click **Join room**. They get the same green room, then **Join now**. Live rooms on the same server also appear in the room list.
 4. If the host turned on the **waiting room**, guests wait until a host or co-host admits them.
 
 ### Roles
@@ -242,6 +242,9 @@ If the host closes the tab or clicks **Leave**, the room ends for everyone. If t
 | <kbd>Space</kbd> (hold) | Push-to-talk: unmutes your mic while held |
 | <kbd>M</kbd> | Turn your mic on or off |
 | <kbd>F</kbd> | Toggle fullscreen |
+| <kbd>Alt</kbd> + <kbd>1</kbd>–<kbd>5</kbd> | Open (or close) People, Chat, Notes, Clips, Jam |
+| <kbd>Esc</kbd> | Close the open menu, then the side panel |
+| <kbd>F11</kbd> | Full-screen window (desktop app) |
 | <kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd> in chat | Send / new line |
 
 Single-key shortcuts and <kbd>Space</kbd> don't fire while you're typing in a text box. The **PTT** button in the guest dock is a separate walkie-talkie: it sends your voice over the stream and ducks the music while you hold it.
@@ -268,16 +271,24 @@ To use your own trusted certificate instead (for example one made with [mkcert](
 
 **Cloudflare Tunnel (quickest, free, no account needed)**
 
-```bash
-# Start WaveRoom first, then:
-cloudflared tunnel --url https://localhost:3443 --no-tls-verify
-```
+On Windows, run `Go-Online.bat`. It installs `cloudflared` once, restarts the server with `WAVEROOM_TUNNEL=quick`, captures the live `https://….trycloudflare.com` address, copies it to your clipboard and shows **Tunnel Online** in the room's status pill. On any OS you can do the same without the script: set `WAVEROOM_TUNNEL=quick` in `.env` (needs `cloudflared` on your PATH) and start the server.
 
-Share the `https://….trycloudflare.com` address it prints. On Windows, `Go-Online.bat` installs `cloudflared` and runs this for you. If you run the Docker image instead, point the tunnel at `http://localhost:3000`.
+For a stable address, create a Cloudflare **Named Tunnel**, then set `TUNNEL_TOKEN` (the server runs `cloudflared tunnel run` for you) and `PUBLIC_URL` (its hostname) in `.env`. If you already run your own tunnel or proxy, `PUBLIC_URL` alone is enough.
 
-To show the tunnel address in the **Share room** pill, set `WAVEROOM_PUBLIC_URL` (see [Configuration](#configuration)) or paste it into the pill's *Public relay / tunnel URL* box; the box is remembered on that device.
+Choose **Remote network** on the start screen. **Copy invite** (in the green room and the room's top bar) then copies the tunnel address with `?room=CODE`; in LAN mode it copies the Wi-Fi link instead. Guests who open a public link are switched to remote mode automatically.
 
-Choose **Remote network** on the start screen (host and guests) so connections use public STUN servers to get through home routers.
+**TURN relay for strict networks**
+
+Mobile carriers (CGNAT) and college or office Wi-Fi often block direct peer-to-peer connections. Add a TURN server in `.env` and WaveRoom serves it to browsers from `/api/ice-servers` (credentials never live in `public/`):
+
+- **Cloudflare Realtime TURN:** set `CLOUDFLARE_TURN_KEY_ID` and `CLOUDFLARE_TURN_API_TOKEN`.
+- **Self-hosted coturn:** set `TURN_URLS` (for example `turn:turn.example.com:443?transport=tcp,turns:turn.example.com:443`) and either `TURN_SECRET` (coturn `use-auth-secret`, short-lived credentials) or `TURN_USERNAME` / `TURN_CREDENTIAL`. Listening on port 443 over UDP, TCP and TLS lets restrictive NATs fall back cleanly.
+
+Open the **health pill** in the top bar to see whether each connection is **Direct P2P** or **Relayed via TURN**.
+
+**Adaptive quality**
+
+Same Wi-Fi keeps 12 Mbps / 60 fps and lossless 48 kHz 16-bit PCM. With remote guests (or Remote network mode) the host switches to 4–6 Mbps / 60 fps and 256 kbps stereo Opus, lowering the per-viewer bitrate as more remote guests join so the host's upload isn't saturated. LAN guests in the same room keep full quality. The health pill's **Quality mode** overrides it: *Auto Adaptive*, *Force Lossless PCM* or *Data Saver* (2 Mbps / 30 fps / 128 kbps Opus).
 
 **Reverse proxy on your own server**
 
@@ -291,7 +302,7 @@ waveroom.example.com {
 
 With Nginx, include `proxy_set_header Upgrade $http_upgrade;`, `proxy_set_header Connection "upgrade";` and `proxy_set_header X-Forwarded-Host $host;` so invite links and QR codes use your domain.
 
-> **Heads-up:** WaveRoom only ships STUN servers, not a TURN relay. Calls between people behind strict corporate or mobile carrier networks may not connect directly. Screen-share and audio work best when the host has a decent upload speed.
+> **Heads-up:** without a TURN server (see above) people behind strict corporate or mobile carrier networks may not connect directly. Screen-share and audio work best when the host has a decent upload speed.
 
 ---
 
@@ -304,12 +315,16 @@ With Nginx, include `proxy_set_header Upgrade $http_upgrade;`, `proxy_set_header
 | `CLOUD_MODE` | `false` | `true` serves HTTP only and skips certificates, for running behind a proxy or tunnel. |
 | `HOST_GRACE` | `15000` | Milliseconds a disconnected host has to return before the room ends. |
 | `PING_EVERY` | `4000` | Milliseconds between server heartbeats; silent connections are dropped after two. |
-| `WAVEROOM_PUBLIC_URL` | *(empty)* | A public relay or tunnel address, e.g. `https://xxxx.trycloudflare.com`. It's offered in the **Share room** pill with the room code added. |
+| `PUBLIC_URL` / `WAVEROOM_PUBLIC_URL` | *(empty)* | A public relay or tunnel address, e.g. `https://waveroom.example.com`. Used for remote invite links. |
+| `WAVEROOM_TUNNEL` | *(empty)* | `quick` starts a free Cloudflare Quick Tunnel and captures its URL (needs `cloudflared`). |
+| `TUNNEL_TOKEN` | *(empty)* | Cloudflare Named Tunnel token; the server runs the tunnel for you. |
+| `STUN_URLS`, `TURN_URLS`, `TURN_SECRET`, `TURN_USERNAME`, `TURN_CREDENTIAL`, `TURN_TTL` | *(see `.env.example`)* | ICE servers served from `/api/ice-servers`. |
+| `CLOUDFLARE_TURN_KEY_ID`, `CLOUDFLARE_TURN_API_TOKEN` | *(empty)* | Cloudflare Realtime TURN; credentials are minted per request. |
 | `WAVEROOM_DATA_DIR` | the app folder | Where the `certs/` folder is written. The desktop app points this at its per-user data folder. |
 
 The desktop app passes these through from its own environment (for example `WAVEROOM_PUBLIC_URL=https://… open -a WaveRoom` on macOS); `PORT` and `HTTP_PORT` become the preferred ports, with automatic fallback.
 
-Set them in your shell or in `docker-compose.yml` under `environment:`. See [`.env.example`](.env.example) for a commented copy.
+WaveRoom also reads a `.env` file next to `server.js` (real environment variables win). Or set them in your shell or in `docker-compose.yml` under `environment:`. See [`.env.example`](.env.example) for a commented copy.
 
 ---
 

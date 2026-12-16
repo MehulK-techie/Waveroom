@@ -146,15 +146,15 @@ startVisualizerLoop();
 // -------------------- UI Helpers --------------------
 function showToast(text) {
   const stack = $('toastStack');
+  while (stack.children.length >= 4) stack.firstChild.remove();
   const el = document.createElement('div');
   el.className = 'toast';
   el.textContent = text;
   stack.appendChild(el);
   setTimeout(() => {
-    el.style.opacity = '0';
-    el.style.transition = 'opacity 0.2s';
+    el.classList.add('leaving');
     setTimeout(() => el.remove(), 220);
-  }, 2600);
+  }, 2800);
 }
 
 function spawnReaction(emoji) {
@@ -189,19 +189,245 @@ async function flushIce(channel, peerId, pc) {
   }
 }
 
+// -------------------- ICE servers, connection path, adaptive profile --------------------
+const net = {
+  ice: { iceServers: [], relay: false, provider: 'none', at: 0, ttl: 0 },
+  tunnel: { url: '', status: 'off', source: '' },
+  primaryIp: '',
+  remoteHints: new Map(),            // peerId -> true/false from the server's peer-joined message
+  path: { direct: 0, relay: 0, rttMs: null },
+  ownOriginRemote: false
+};
+
+function isPrivateHost(host) {
+  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || /\.local$/i.test(host) ||
+    /^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host);
+}
+net.ownOriginRemote = !isPrivateHost(location.hostname);
+
+async function loadIceConfig() {
+  try {
+    const res = await fetch('/api/ice-servers', { cache: 'no-store' });
+    const data = await res.json();
+    net.ice = { iceServers: data.iceServers || [], relay: Boolean(data.relay), provider: data.provider || 'none', ttl: data.ttl || 0, at: Date.now() };
+  } catch {
+    net.ice.at = Date.now();
+  }
+  renderHealth();
+}
+
+function peerIsRemote(id) {
+  const p = state.peersSnapshot.find((x) => x.id === id);
+  if (p && typeof p.remote === 'boolean') return p.remote;
+  return net.remoteHints.get(id) === true;
+}
+function rtcConfigFor(peerId) {
+  // Refresh short-lived TURN credentials well before they expire.
+  if (net.ice.ttl && Date.now() - net.ice.at > (net.ice.ttl * 1000) / 2) loadIceConfig();
+  const remote = state.connectMode === 'remote' || net.ownOriginRemote || peerIsRemote(peerId);
+  return getRtcConfig(!remote, net.ice.iceServers);
+}
+
+// Adaptive quality. LAN keeps 12 Mbps / 60 fps and lossless PCM; remote guests get 4-6 Mbps (scaled down as
+// more remote peers join, so the host's upload is shared, not saturated) and 256 kbps stereo Opus.
+const REMOTE_UPLOAD_BUDGET_MBPS = 16;
+const QMODE_KEY = 'waveroom.qualityMode';
+state.qualityMode = (() => { try { return localStorage.getItem(QMODE_KEY) || 'auto'; } catch { return 'auto'; } })();
+if (!['auto', 'lossless', 'saver'].includes(state.qualityMode)) state.qualityMode = 'auto';
+
+function remotePeerIds() {
+  return state.peersSnapshot.filter((p) => p.id !== state.peerId && p.remote).map((p) => p.id);
+}
+function anyRemote() { return state.connectMode === 'remote' || remotePeerIds().length > 0; }
+function lanCeilingMbps() { return Number($('qualitySelect')?.value || 12); }
+function profileFor(peerId) {
+  const ceil = lanCeilingMbps();
+  const remote = peerId ? (state.connectMode === 'remote' || peerIsRemote(peerId)) : anyRemote();
+  if (state.qualityMode === 'saver') return { mbps: Math.min(2, ceil), fps: 30, audioKbps: 128, pcm: false, remote, label: 'Data Saver' };
+  if (state.qualityMode === 'lossless') return { mbps: ceil, fps: 60, audioKbps: 510, pcm: true, remote, label: 'Lossless' };
+  if (remote) {
+    const n = Math.max(1, remotePeerIds().length);
+    const mbps = Math.min(ceil, Math.max(1.5, Math.min(6, Math.round((REMOTE_UPLOAD_BUDGET_MBPS / n) * 2) / 2)));
+    return { mbps, fps: 60, audioKbps: 256, pcm: false, remote, label: 'Remote adaptive' };
+  }
+  return { mbps: ceil, fps: 60, audioKbps: 510, pcm: true, remote, label: 'LAN' };
+}
+function wantPcm() {
+  if (state.qualityMode === 'saver') return false;
+  if (state.qualityMode === 'lossless') return true;
+  return !anyRemote();
+}
+const fmtMbps = (n) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
+
+async function applyProfile() {
+  if (!state.isHost && state.presenterId !== state.peerId) { renderHealth(); return; }
+  const hint = $('contentHintSelect')?.value || 'motion';
+  for (const [id, pc] of state.broadcastOutPeers) {
+    const pr = profileFor(id);
+    await tuneVideoSender(pc, { maxBitrateMbps: pr.mbps, maxFramerate: pr.fps, contentHint: hint, audioBitrateKbps: pr.audioKbps });
+  }
+  // Screen / file shares switch between the lossless PCM stream and Opus on the fly; audio-only shares are PCM-only.
+  const streaming = state.localBroadcastStream && state.presenterId === state.peerId && (state.streamMode === 'screen' || state.streamMode === 'file');
+  if (streaming && $('pcmBoostToggle').checked) {
+    const want = wantPcm();
+    if (want && !state.pcmActive) {
+      if (await startPcmCapture(state.localBroadcastStream)) announceStreamAudio();
+    } else if (!want && state.pcmActive) {
+      stopPcmCapture();
+      announceStreamAudio();
+    }
+  }
+  renderHealth();
+}
+let applyProfileTimer = 0;
+function scheduleProfile() {
+  clearTimeout(applyProfileTimer);
+  applyProfileTimer = setTimeout(() => { applyProfile().catch(() => {}); }, 350);
+}
+function announceStreamAudio() {
+  const pr = profileFor(null);
+  wsSend({
+    type: 'stream-status',
+    streamMode: state.streamMode,
+    pcmActive: state.pcmActive,
+    sampleRate: 48000,
+    nowPlaying: {
+      title: state.streamMode === 'file' ? 'Local video' : `${state.displayName}'s screen`,
+      artist: state.pcmActive ? '48 kHz PCM' : `${pr.audioKbps} kbps Opus`,
+      status: 'Playing'
+    }
+  });
+}
+
+// Which path did ICE pick for each connection? Direct P2P, or relayed through TURN?
+async function samplePaths() {
+  const pcs = [...state.broadcastOutPeers.values(), ...state.callPeers.values()];
+  if (state.broadcastInPc) pcs.push(state.broadcastInPc);
+  let direct = 0; let relay = 0; let rtt = null;
+  for (const pc of pcs) {
+    if (!pc || pc.connectionState === 'closed' || pc.connectionState === 'new') continue;
+    try {
+      const stats = await pc.getStats();
+      let pair = null;
+      stats.forEach((r) => { if (r.type === 'transport' && r.selectedCandidatePairId) pair = stats.get(r.selectedCandidatePairId); });
+      if (!pair) stats.forEach((r) => { if (r.type === 'candidate-pair' && r.state === 'succeeded' && (r.nominated || r.selected)) pair = r; });
+      if (!pair) continue;
+      const local = stats.get(pair.localCandidateId);
+      const remote = stats.get(pair.remoteCandidateId);
+      const viaRelay = (local && local.candidateType === 'relay') || (remote && remote.candidateType === 'relay');
+      if (viaRelay) relay += 1; else direct += 1;
+      if (typeof pair.currentRoundTripTime === 'number') rtt = Math.round(pair.currentRoundTripTime * 1000);
+    } catch {}
+  }
+  net.path = { direct, relay, rttMs: rtt };
+  renderHealth();
+}
+setInterval(() => { if (!$('roomView').classList.contains('hidden')) samplePaths(); }, 3000);
+
+// Public tunnel: the server auto-detects the live https URL (Quick Tunnel, named tunnel or PUBLIC_URL).
+function tunnelBase() {
+  let own = '';
+  try { own = (localStorage.getItem('waveroom.publicUrl') || '').trim(); } catch {}
+  return (own || net.tunnel.url || (net.ownOriginRemote ? location.origin : '')).replace(/\/+$/, '');
+}
+function inviteUrl(code) {
+  const room = code ? `/?room=${encodeURIComponent(code)}` : '/';
+  if (state.connectMode === 'remote') {
+    const base = tunnelBase();
+    return base ? `${base}${room}` : '';
+  }
+  if (state.lanUrl) { try { return `${new URL(state.lanUrl).origin}${room}`; } catch {} }
+  return `${location.origin}${room}`;
+}
+async function copyInvite(code) {
+  const url = inviteUrl(code);
+  if (!url) {
+    showToast('No public tunnel yet. Run Go-Online.bat, or set PUBLIC_URL / WAVEROOM_TUNNEL=quick in .env.');
+    return;
+  }
+  await copyText(url, 'Invite link');
+}
+function applyTunnelInfo(t) {
+  if (!t) return;
+  net.tunnel = { url: t.url || '', status: t.status || 'off', source: t.source || '' };
+  renderHealth();
+}
+async function pollTunnel() {
+  try { applyTunnelInfo(await (await fetch('/api/tunnel', { cache: 'no-store' })).json()); } catch {}
+}
+
+function renderHealth() {
+  const online = Boolean(tunnelBase());
+  const remoteMode = state.connectMode === 'remote';
+  const pill = $('healthPillBtn');
+  if (!pill) return;
+  $('sharePillText').textContent = online ? 'Tunnel Online' : 'LAN Only';
+  pill.classList.toggle('tunnel', online);
+  pill.classList.toggle('bad', remoteMode && !online);
+
+  const pr = profileFor(null);
+  const rate = $('healthRateText');
+  if (rate) {
+    rate.textContent = `${fmtMbps(pr.mbps)} Mbps · ${pr.fps} fps`;
+    rate.classList.toggle('hidden', !state.isHost);
+    pill.querySelector('.hp-host')?.classList.toggle('hidden', !state.isHost);
+  }
+  $('healthModeTag').textContent = remoteMode ? 'Remote' : 'LAN';
+  const hint = {
+    auto: 'LAN: 12 Mbps / 60 fps + lossless PCM. Remote guests: 4-6 Mbps / 60 fps + 256 kbps Opus, scaled by how many remote peers share your upload.',
+    lossless: 'Always 48 kHz 16-bit PCM and your LAN bitrate, even for remote guests. Needs a fast upload.',
+    saver: '2 Mbps / 30 fps with 128 kbps Opus. Best for weak mobile data.'
+  }[state.qualityMode];
+  if ($('qualityModeHint')) $('qualityModeHint').textContent = hint;
+  document.querySelectorAll('#qualityModeSeg [data-qmode]').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.qmode === state.qualityMode)));
+
+  const { direct, relay } = net.path;
+  let pathTag = '<span class="diag-tag">Not connected yet</span>';
+  if (direct + relay > 0) {
+    if (relay === 0) pathTag = '<span class="diag-tag good">Direct P2P</span>';
+    else if (direct === 0) pathTag = '<span class="diag-tag relay">Relayed via TURN</span>';
+    else pathTag = `<span class="diag-tag good">Direct ×${direct}</span><span class="diag-tag relay">TURN ×${relay}</span>`;
+  }
+  const turn = net.ice.relay ? `<span class="diag-tag good">On · ${net.ice.provider}</span>` : '<span class="diag-tag">Not set (STUN only)</span>';
+  const tun = online
+    ? `<span class="diag-tag blue">Online</span>`
+    : `<span class="diag-tag">${net.tunnel.status === 'starting' ? 'Starting…' : 'LAN only'}</span>`;
+  const audio = pr.pcm ? '48 kHz · 16-bit PCM' : `Opus stereo · ${pr.audioKbps} kbps`;
+  const rtt = state.lastRtt != null ? `${state.lastRtt} ms` : '--';
+  const esc = (v) => String(v).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const rows = [
+    ['Connection path', pathTag],
+    ['Network mode', esc(remoteMode ? 'Remote Network' : 'Same Wi-Fi (LAN)')],
+    ['Audio', esc(audio)],
+    ['Video target', esc(`${fmtMbps(pr.mbps)} Mbps · ${pr.fps} fps`)],
+    ['Profile', esc(pr.label)],
+    ['Signal latency', esc(rtt)],
+    ['Media RTT', esc(net.path.rttMs != null ? `${net.path.rttMs} ms` : '--')],
+    ['Remote peers', esc(String(remotePeerIds().length))],
+    ['Public tunnel', tun],
+    ['TURN relay', turn]
+  ];
+  if (net.primaryIp) rows.splice(2, 0, ['LAN address', esc(net.primaryIp)]);
+  $('diagList').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+}
+
 // -------------------- Connection Mode & LAN Room Discovery --------------------
 function setConnectMode(mode) {
   state.connectMode = mode;
   $('modeLanBtn').classList.toggle('active', mode === 'lan');
   $('modeNetBtn').classList.toggle('active', mode === 'remote');
-  $('remoteServerField').classList.toggle('hidden', mode === 'lan');
+  $('remoteServerField').classList.toggle('hidden', mode === 'lan' || net.ownOriginRemote);
+  renderHealth();
+  scheduleProfile();
 
   if (mode === 'lan') {
     $('wifiHintBanner').querySelector('span').textContent =
       'For the best quality and lowest delay, keep everyone on the same Wi-Fi or mobile hotspot.';
   } else {
     $('wifiHintBanner').querySelector('span').textContent =
-      'Paste a friend’s remote room URL to connect across networks, or run Go-Online.bat on your PC.';
+      net.ownOriginRemote
+        ? 'You are on a public link. Connections use a TURN relay automatically when a direct path is blocked.'
+        : 'Paste a friend’s remote room URL to join across networks, or run Go-Online.bat to host one.';
   }
 }
 
@@ -520,7 +746,8 @@ function updateMediaButtons() {
   $('toggleMicBtn').querySelector('span').textContent = state.micOn ? 'Mic on' : 'Muted';
   $('toggleCamBtn').querySelector('span').textContent = state.camOn ? 'Cam on' : 'Cam off';
   const locked = state.roomCode && !isMod() && !state.room.allowUnmute && !state.micOn;
-  $('toggleMicBtn').title = locked ? 'The host has turned off unmuting' : 'Microphone (Ctrl/Cmd+D, hold Space to talk)';
+  $('toggleMicBtn').dataset.tip = locked ? 'The host has turned off unmuting' : (state.micOn ? 'Mute (Ctrl/Cmd+D)' : 'Unmute (Ctrl/Cmd+D, or hold Space)');
+  $('toggleCamBtn').dataset.tip = state.camOn ? 'Turn off camera (Ctrl/Cmd+E)' : 'Turn on camera (Ctrl/Cmd+E)';
 }
 
 async function initiateCallPeer(targetId) {
@@ -530,7 +757,7 @@ async function initiateCallPeer(targetId) {
   }
   if (!state.localCallStream) return;
 
-  const pc = new RTCPeerConnection(getRtcConfig(state.connectMode === 'lan'));
+  const pc = new RTCPeerConnection(rtcConfigFor(targetId));
   state.callPeers.set(targetId, pc);
 
   for (const track of state.localCallStream.getTracks()) {
@@ -561,7 +788,7 @@ async function handleCallSignal(fromId, signal) {
 
   let pc = state.callPeers.get(fromId);
   if (!pc) {
-    pc = new RTCPeerConnection(getRtcConfig(state.connectMode === 'lan'));
+    pc = new RTCPeerConnection(rtcConfigFor(fromId));
     state.callPeers.set(fromId, pc);
 
     if (state.localCallStream) {
@@ -843,7 +1070,7 @@ async function createBroadcastPeer(viewerId) {
   }
   if (!state.localBroadcastStream) return;
 
-  const pc = new RTCPeerConnection(getRtcConfig(state.connectMode === 'lan'));
+  const pc = new RTCPeerConnection(rtcConfigFor(viewerId));
   state.broadcastOutPeers.set(viewerId, pc);
 
   for (const track of state.localBroadcastStream.getTracks()) {
@@ -862,12 +1089,15 @@ async function createBroadcastPeer(viewerId) {
     }
   };
 
+  const profile = profileFor(viewerId);
   const offer = await pc.createOffer();
-  offer.sdp = enhanceAudioSDP(offer.sdp, 510000);
+  offer.sdp = enhanceAudioSDP(offer.sdp, profile.audioKbps * 1000);
   await pc.setLocalDescription(offer);
 
   await tuneVideoSender(pc, {
-    maxBitrateMbps: Number($('qualitySelect')?.value || 12),
+    maxBitrateMbps: profile.mbps,
+    maxFramerate: profile.fps,
+    audioBitrateKbps: profile.audioKbps,
     contentHint: $('contentHintSelect')?.value || 'motion'
   });
 
@@ -919,7 +1149,7 @@ async function startScreenShare(audioOnly = false) {
     state.streamMode = audioOnly ? 'audio' : 'screen';
     state.presenterId = state.peerId;
 
-    const usePcm = audioOnly || $('pcmBoostToggle').checked;
+    const usePcm = audioOnly || ($('pcmBoostToggle').checked && wantPcm());
     let pcmStarted = false;
     if (usePcm && stream.getAudioTracks().length) {
       pcmStarted = await startPcmCapture(stream);
@@ -949,7 +1179,7 @@ async function startScreenShare(audioOnly = false) {
       sampleRate: 48000,
       nowPlaying: {
         title: audioOnly ? 'Audio stream' : `${state.displayName}'s screen`,
-        artist: pcmStarted ? '48 kHz PCM' : '510 kbps Opus',
+        artist: pcmStarted ? '48 kHz PCM' : `${profileFor(null).audioKbps} kbps Opus`,
         status: 'Playing'
       }
     });
@@ -986,7 +1216,7 @@ async function startLocalMovieFile(file) {
   state.presenterId = state.peerId;
 
   let pcmStarted = false;
-  if ($('pcmBoostToggle').checked && state.localBroadcastStream.getAudioTracks().length) {
+  if ($('pcmBoostToggle').checked && wantPcm() && state.localBroadcastStream.getAudioTracks().length) {
     pcmStarted = await startPcmCapture(state.localBroadcastStream);
   }
 
@@ -1019,7 +1249,7 @@ async function handleBroadcastSignal(fromId, signal) {
   }
 
   if (!state.broadcastInPc) {
-    const pc = new RTCPeerConnection(getRtcConfig(state.connectMode === 'lan'));
+    const pc = new RTCPeerConnection(rtcConfigFor(fromId));
     state.broadcastInPc = pc;
 
     pc.onicecandidate = (e) => {
@@ -1180,8 +1410,8 @@ function renderRoomState(msg) {
     dot.classList.remove('idle');
     const labelMap = {
       audio: '48 kHz PCM',
-      screen: msg.pcmActive ? 'Screen · 48 kHz PCM' : 'Screen · Opus 510k',
-      file: msg.pcmActive ? 'File · 48 kHz PCM' : 'File · Opus 510k',
+      screen: msg.pcmActive ? 'Screen · 48 kHz PCM' : 'Screen · Opus stereo',
+      file: msg.pcmActive ? 'File · 48 kHz PCM' : 'File · Opus stereo',
       youtube: 'YouTube Sync',
       'cloud-media': 'Shared Track'
     };
@@ -1229,6 +1459,8 @@ function renderRoomState(msg) {
   }
 
   $('peerCount').textContent = String(state.peersSnapshot.length);
+  scheduleProfile();
+  renderHealth();
   $('allowAllDjCheck').checked = Boolean(msg.allowAllDj);
   renderHostControls();
   renderPeople();
@@ -1412,6 +1644,7 @@ function connectAndEnter(mode, roomCode = '') {
         }
         break;
       case 'peer-joined':
+        net.remoteHints.set(msg.peerId, Boolean(msg.remote));
         showToast(`${msg.name} joined`);
         if (state.localBroadcastStream && state.streamMode !== 'audio') {
           await createBroadcastPeer(msg.peerId);
@@ -1574,6 +1807,7 @@ function connectAndEnter(mode, roomCode = '') {
       case 'pong':
         state.lastRtt = Date.now() - msg.t;
         $('pingPill').textContent = `${state.lastRtt} ms`;
+        if (!$('healthPopover').classList.contains('hidden')) renderHealth();
         break;
     }
   };
@@ -1624,8 +1858,9 @@ function enterRoomUI() {
   $('lobbyView').classList.add('hidden');
   $('waitingView').classList.add('hidden');
   $('sharePopoverCode').textContent = state.roomCode;
+  $('tbRoomLabel').textContent = state.roomCode;
   if (state.isHost) {
-    $('hostAppStrip').classList.remove('hidden');
+    $('appsMenuBtn').classList.remove('hidden');
     $('shareLosslessBtn').classList.remove('hidden');
     $('localMovieLabel').classList.remove('hidden');
     $('hostQualityGroup').classList.remove('hidden');
@@ -1634,8 +1869,11 @@ function enterRoomUI() {
     $('hostWinTip').classList.add('hidden');
     $('guestAudioGroup').classList.remove('hidden');
     $('pocketModeBtn').classList.remove('hidden');
+    $('pttBtn').classList.remove('hidden');
   }
 
+  renderHealth();
+  samplePaths();
   // Live session timer (like Google Meet)
   if (state.sessionTimer) clearInterval(state.sessionTimer);
   state.sessionTimer = setInterval(() => {
@@ -1650,7 +1888,7 @@ function enterRoomUI() {
 $('createRoomBtn').onclick = () => openLobby('host');
 $('joinRoomBtn').onclick = () => {
   const code = ($('roomCodeInput').value || '').trim().toUpperCase();
-  if (!code && state.connectMode === 'lan') return showToast('Enter a room code');
+  if (!code && (state.connectMode === 'lan' || net.ownOriginRemote)) return showToast('Enter a room code');
   openLobby('guest', code);
 };
 
@@ -1681,23 +1919,20 @@ $('movieFileInput').onchange = (e) => {
 };
 
 $('qualitySelect').onchange = async () => {
-  for (const pc of state.broadcastOutPeers.values()) {
-    await tuneVideoSender(pc, {
-      maxBitrateMbps: Number($('qualitySelect').value),
-      contentHint: $('contentHintSelect').value
-    });
-  }
-  showToast(`Bitrate set to ${$('qualitySelect').value} Mbps`);
+  await applyProfile();
+  showToast(`LAN bitrate set to ${$('qualitySelect').value} Mbps`);
 };
 
-$('contentHintSelect').onchange = async () => {
-  for (const pc of state.broadcastOutPeers.values()) {
-    await tuneVideoSender(pc, {
-      maxBitrateMbps: Number($('qualitySelect').value),
-      contentHint: $('contentHintSelect').value
-    });
-  }
-};
+$('contentHintSelect').onchange = () => applyProfile();
+
+document.querySelectorAll('#qualityModeSeg [data-qmode]').forEach((b) => {
+  b.onclick = async () => {
+    state.qualityMode = b.dataset.qmode;
+    try { localStorage.setItem(QMODE_KEY, state.qualityMode); } catch {}
+    await applyProfile();
+    showToast({ auto: 'Auto adaptive quality', lossless: 'Forced lossless PCM', saver: 'Data saver on' }[state.qualityMode]);
+  };
+});
 
 $('resyncBtn').onclick = () => wsSend({ type: 'resync-request' });
 $('allowAllDjCheck').onchange = (e) => wsSend({ type: 'toggle-dj', targetId: 'ALL', enabled: e.target.checked });
@@ -1796,6 +2031,22 @@ window.addEventListener('keydown', (e) => {
     toggleHand();
     return;
   }
+  if (e.key === 'Escape' && inRoom) {
+    const anyPop = POPOVERS.some((id) => !$(id).classList.contains('hidden'));
+    if (anyPop) closePopovers(); else if (drawerOpen()) closeDrawer();
+    return;
+  }
+  if (e.altKey && !mod && inRoom && /^[1-5]$/.test(e.key)) {
+    e.preventDefault();
+    const name = Object.keys(RAIL_TABS)[Number(e.key) - 1];
+    if (drawerOpen() && activeRailTab === name) closeDrawer(); else openDrawer(name);
+    return;
+  }
+  if (e.key === 'F11' && winApi) {
+    e.preventDefault();
+    winApi.isFullscreen().then((f) => winApi.setFullscreen(!f)).catch(() => {});
+    return;
+  }
   if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
   if (!inRoom) return;
   if (e.code === 'Space' && !e.repeat) {
@@ -1824,23 +2075,44 @@ document.querySelectorAll('[data-media]').forEach((btn) => {
 });
 
 const RAIL_TABS = { peers: ['tabPeersBtn', 'peersPanel'], chat: ['tabChatBtn', 'chatPanel'], notes: ['tabNotesBtn', 'notesPanel'], clips: ['tabClipsBtn', 'clipsPanel'], queue: ['tabQueueBtn', 'queuePanel'] };
+const RAIL_TITLES = { peers: 'People', chat: 'Chat', notes: 'Notes & decisions', clips: 'Clips', queue: 'Jam · Aux & headset' };
 let activeRailTab = 'peers';
+const drawerOpen = () => !$('workspaceGrid').classList.contains('sidebar-collapsed');
+function syncRailButtons() {
+  const open = drawerOpen();
+  for (const [name, [btn]] of Object.entries(RAIL_TABS)) {
+    const on = open && name === activeRailTab;
+    $(btn).classList.toggle('active', on);
+    $(btn).setAttribute('aria-pressed', String(on));
+  }
+}
 function setSidebarTab(tab) {
   activeRailTab = tab;
-  for (const [name, [btn, panel]] of Object.entries(RAIL_TABS)) {
-    $(btn).classList.toggle('active', name === tab);
-    $(panel).classList.toggle('hidden', name !== tab);
-  }
-  if (tab === 'chat') {
+  for (const [name, [, panel]] of Object.entries(RAIL_TABS)) $(panel).classList.toggle('hidden', name !== tab);
+  $('drawerTitle').textContent = RAIL_TITLES[tab];
+  if (tab === 'chat' && drawerOpen()) {
     unreadChat = 0;
     $('chatUnread').classList.add('hidden');
     const box = $('chatMessages');
     box.scrollTop = box.scrollHeight;
   }
+  syncRailButtons();
 }
-for (const name of Object.keys(RAIL_TABS)) $(RAIL_TABS[name][0]).onclick = () => setSidebarTab(name);
-
-$('sidebarToggleBtn').onclick = () => $('workspaceGrid').classList.toggle('sidebar-collapsed');
+function openDrawer(tab) {
+  closePopovers();
+  if (tab) activeRailTab = tab;
+  $('workspaceGrid').classList.remove('sidebar-collapsed');
+  setSidebarTab(activeRailTab);
+}
+function closeDrawer() {
+  $('workspaceGrid').classList.add('sidebar-collapsed');
+  syncRailButtons();
+}
+for (const name of Object.keys(RAIL_TABS)) {
+  $(RAIL_TABS[name][0]).onclick = () => (drawerOpen() && activeRailTab === name ? closeDrawer() : openDrawer(name));
+}
+$('sidebarToggleBtn').onclick = closeDrawer;
+setSidebarTab('peers');
 
 const copyText = async (text, label) => {
   if (!text) return showToast('Link not available yet');
@@ -1851,8 +2123,8 @@ const copyText = async (text, label) => {
     showToast(text);
   }
 };
-const copyJoinLink = () => copyText(state.lanUrl || window.location.href, 'Room link');
-$('copyLinkBtn').onclick = copyJoinLink;
+const copyJoinLink = () => copyInvite(state.roomCode);
+$('copyLinkBtn').onclick = () => copyText(state.lanUrl || window.location.href, 'LAN link');
 $('roomCodeChip').onclick = copyJoinLink;
 $('copyHttpLinkBtn').onclick = () => copyText(state.lanHttpUrl, 'HTTP link');
 $('copyPublicLinkBtn').onclick = () => copyText(publicRoomUrl(), 'Public link');
@@ -1873,15 +2145,22 @@ $('leaveBtn').onclick = () => {
 // ======================================================================================
 
 // -------------------- Popovers --------------------
-const POPOVERS = ['sharePopover', 'hostControlsPopover', 'devicePopover', 'peerMenu'];
+const POPOVERS = ['sharePopover', 'hostControlsPopover', 'devicePopover', 'peerMenu', 'healthPopover', 'shareMenu', 'reactMenu', 'hostAppStrip'];
+const POPOVER_BUTTONS = { sharePopover: 'sharePillBtn', hostControlsPopover: 'hostControlsBtn', healthPopover: 'healthPillBtn', shareMenu: 'shareMenuBtn', reactMenu: 'reactMenuBtn', hostAppStrip: 'appsMenuBtn' };
+function syncPopoverButtons() {
+  for (const [pop, btn] of Object.entries(POPOVER_BUTTONS)) $(btn).setAttribute('aria-expanded', String(!$(pop).classList.contains('hidden')));
+}
 function closePopovers(except = '') {
   for (const id of POPOVERS) if (id !== except) $(id).classList.add('hidden');
+  syncPopoverButtons();
 }
 function togglePopover(id) {
   const el = $(id);
   const open = el.classList.contains('hidden');
   closePopovers(id);
   el.classList.toggle('hidden', !open);
+  if (open && id === 'healthPopover') { renderHealth(); samplePaths(); }
+  syncPopoverButtons();
   return open;
 }
 // Places a fixed-position popover next to `anchor`, above it when there is no room below.
@@ -2004,16 +2283,53 @@ function stopLobbyStream() {
   if (lobbyMeterCtx) { try { lobbyMeterCtx.close(); } catch {} lobbyMeterCtx = null; }
   if (state.lobbyStream) { state.lobbyStream.getTracks().forEach((t) => t.stop()); state.lobbyStream = null; }
   $('lobbyVideo').srcObject = null;
-  $('lobbyMicLevel').style.width = '0%';
+  $('lobbyMicLevel').style.transform = 'scaleX(0)';
+  drawLobbyWave(null);
+}
+
+// Live mic waveform in the Green Room (bars driven by the analyser; flat line when the mic is off).
+function drawLobbyWave(freq) {
+  const c = $('lobbyWave');
+  if (!c) return;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const w = Math.max(1, Math.round(c.clientWidth * dpr));
+  const h = Math.max(1, Math.round(c.clientHeight * dpr));
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, w, h);
+  const bars = Math.max(12, Math.floor(w / (6 * dpr)));
+  const step = w / bars;
+  const grad = ctx.createLinearGradient(0, 0, w, 0);
+  grad.addColorStop(0, '#34d399');
+  grad.addColorStop(1, '#4f8cff');
+  ctx.fillStyle = freq ? grad : 'rgba(255,255,255,0.14)';
+  for (let i = 0; i < bars; i++) {
+    const v = freq ? freq[Math.min(freq.length - 1, Math.floor((i / bars) * freq.length * 0.6))] / 255 : 0;
+    const bh = Math.max(2 * dpr, v * h);
+    ctx.beginPath();
+    ctx.roundRect(i * step + step * 0.2, (h - bh) / 2, step * 0.6, bh, step * 0.3);
+    ctx.fill();
+  }
+}
+
+function lobbyInitials() {
+  const name = ($('nameInput').value || '').trim();
+  const parts = name.split(/\s+/).filter(Boolean);
+  const text = parts.length ? (parts[0][0] + (parts.length > 1 ? parts[parts.length - 1][0] : '')).toUpperCase() : '?';
+  $('lobbyAvatar').textContent = text;
+  $('lobbyNameTag').textContent = name || 'You';
 }
 
 function renderLobbyToggles() {
+  lobbyInitials();
   const mic = $('lobbyMicBtn');
   const cam = $('lobbyCamBtn');
   mic.classList.toggle('btn-active', state.joinWithMic);
   cam.classList.toggle('btn-active', state.joinWithCam);
   mic.querySelector('span').textContent = state.joinWithMic ? 'Mic on' : 'Mic off';
   cam.querySelector('span').textContent = state.joinWithCam ? 'Cam on' : 'Cam off';
+  mic.dataset.tip = state.joinWithMic ? 'Turn off microphone (Ctrl/Cmd+D)' : 'Turn on microphone (Ctrl/Cmd+D)';
+  cam.dataset.tip = state.joinWithCam ? 'Turn off camera (Ctrl/Cmd+E)' : 'Turn on camera (Ctrl/Cmd+E)';
   const hasVideo = Boolean(state.lobbyStream && state.lobbyStream.getVideoTracks().length);
   $('lobbyCamOff').classList.toggle('hidden', hasVideo);
   try { localStorage.setItem('waveroom.joinPrefs', JSON.stringify({ mic: state.joinWithMic, cam: state.joinWithCam })); } catch {}
@@ -2064,14 +2380,18 @@ async function startLobbyPreview() {
         lobbyMeterCtx = new AC();
         const analyser = lobbyMeterCtx.createAnalyser();
         analyser.fftSize = 512;
+        analyser.smoothingTimeConstant = 0.75;
         lobbyMeterCtx.createMediaStreamSource(new MediaStream([audio])).connect(analyser);
         const buf = new Uint8Array(analyser.fftSize);
+        const freq = new Uint8Array(analyser.frequencyBinCount);
         const tick = () => {
           analyser.getByteTimeDomainData(buf);
+          analyser.getByteFrequencyData(freq);
           let sum = 0;
           for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; sum += v * v; }
           const level = Math.min(1, Math.sqrt(sum / buf.length) * 4);
-          $('lobbyMicLevel').style.width = `${Math.round(level * 100)}%`;
+          $('lobbyMicLevel').style.transform = `scaleX(${level.toFixed(3)})`;
+          drawLobbyWave(freq);
           lobbyMeterRaf = requestAnimationFrame(tick);
         };
         tick();
@@ -2079,6 +2399,7 @@ async function startLobbyPreview() {
     }
   }
   renderLobbyToggles();
+  if (!state.lobbyStream || !state.lobbyStream.getAudioTracks().length) drawLobbyWave(null);
   populateDeviceSelects();
 }
 
@@ -2100,14 +2421,61 @@ function maybeRedirectRemote(mode, roomCode) {
 
 async function openLobby(mode, roomCode = '') {
   if (maybeRedirectRemote(mode, roomCode)) return;
-  state.pendingJoin = { mode, roomCode };
+  // A host picks the room code up front so the invite link can be shared before the room starts.
+  const code = mode === 'host' ? makeRoomCodeClient() : roomCode;
+  state.pendingJoin = { mode, roomCode: code };
   $('landingView').classList.add('hidden');
   $('lobbyView').classList.remove('hidden');
-  $('lobbyTitle').textContent = mode === 'host' ? 'Start your room' : `Join room ${roomCode}`;
+  const remote = state.connectMode === 'remote';
+  $('lobbyTitle').textContent = mode === 'host' ? 'Start your room' : (code ? `Join room ${code}` : 'Join a room');
   $('lobbySub').textContent = 'Check your camera, microphone and speaker before you go in.';
-  $('lobbyJoinBtn').textContent = mode === 'host' ? 'Start room' : 'Join now';
+  $('lobbyJoinBtn').textContent = mode === 'host' ? 'Start room' : 'Join room';
+  $('lobbyRoomCode').textContent = code || '----';
+  $('lobbyModePill').className = `status-pill${remote ? ' remote' : ''}`;
+  $('lobbyModePill').lastElementChild.textContent = remote ? 'Remote network' : 'Same Wi-Fi (LAN)';
+  $('lobbyCopyInviteBtn').disabled = !code;
+  fetchServerInfo(code || '');
+  pollTunnel();
   await startLobbyPreview();
 }
+
+function makeRoomCodeClient() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const rnd = new Uint32Array(4);
+  crypto.getRandomValues(rnd);
+  return Array.from(rnd, (n) => chars[n % chars.length]).join('');
+}
+$('lobbyCopyInviteBtn').onclick = () => copyInvite(state.pendingJoin && state.pendingJoin.roomCode);
+$('nameInput').addEventListener('input', lobbyInitials);
+
+// Short chime on the chosen speaker, so people can check output before joining.
+$('lobbyTestSpeakerBtn').onclick = async () => {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AC();
+    const dest = ctx.createMediaStreamDestination();
+    const now = ctx.currentTime;
+    for (const [freq, at] of [[659, 0], [880, 0.2], [1319, 0.4]]) {
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.type = 'sine';
+      o.frequency.value = freq;
+      g.gain.setValueAtTime(0.0001, now + at);
+      g.gain.exponentialRampToValueAtTime(0.25, now + at + 0.03);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + at + 0.45);
+      o.connect(g).connect(dest);
+      o.start(now + at);
+      o.stop(now + at + 0.5);
+    }
+    const el = new Audio();
+    el.srcObject = dest.stream;
+    if (canPickSpeaker && state.devices.audioOut) await el.setSinkId(state.devices.audioOut).catch(() => {});
+    await el.play();
+    setTimeout(() => { try { el.pause(); ctx.close(); } catch {} }, 1100);
+  } catch {
+    showToast('Could not play the test sound');
+  }
+};
 
 $('lobbyMicBtn').onclick = () => { state.joinWithMic = !state.joinWithMic; startLobbyPreview(); };
 $('lobbyCamBtn').onclick = () => { state.joinWithCam = !state.joinWithCam; startLobbyPreview(); };
@@ -2325,13 +2693,22 @@ function renderMeetStrip() {
   strip.classList.toggle('hidden', stripMembers.length === 0);
 }
 
+if (state.layout === 'spotlight') state.layout = 'auto';
 $('layoutSelect').value = state.layout;
+function syncLayoutSeg() {
+  document.querySelectorAll('[data-layout]').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.layout === state.layout)));
+}
 $('layoutSelect').onchange = (e) => {
   state.layout = e.target.value;
   state.pinnedId = null;
   try { localStorage.setItem('waveroom.layout', state.layout); } catch {}
+  syncLayoutSeg();
   renderMeetStrip();
 };
+document.querySelectorAll('[data-layout]').forEach((b) => {
+  b.onclick = () => { $('layoutSelect').value = b.dataset.layout; $('layoutSelect').onchange({ target: $('layoutSelect') }); };
+});
+syncLayoutSeg();
 
 // -------------------- People, waiting room, hands, host controls --------------------
 function canModerateClient(p) {
@@ -2660,7 +3037,7 @@ function addChatMessage(m) {
   box.appendChild(renderChatItem(m));
   while (box.children.length > 300) box.firstChild.remove();
   if (nearBottom || m.fromId === state.peerId) box.scrollTop = box.scrollHeight;
-  if (activeRailTab !== 'chat' && m.fromId !== state.peerId) {
+  if (!(activeRailTab === 'chat' && drawerOpen()) && m.fromId !== state.peerId) {
     unreadChat += 1;
     $('chatUnread').textContent = String(unreadChat);
     $('chatUnread').classList.remove('hidden');
@@ -3100,19 +3477,25 @@ function publicRoomUrl() {
 function applyShareInfo(info) {
   serverPublicBase = (info.publicUrl || '').replace(/\/?\?room=.*$/, '');
   if (document.activeElement !== $('publicUrlInput')) $('publicUrlInput').value = publicBase();
-  $('sharePillText').textContent = publicBase() ? 'LAN + tunnel' : `LAN ${info.primaryIp || ''}`.trim();
+  net.primaryIp = info.primaryIp || '';
+  applyTunnelInfo(info.tunnel);
   $('copyPublicLinkBtn').disabled = !publicBase();
 }
 $('publicUrlInput').addEventListener('change', (e) => {
   const v = e.target.value.trim();
   if (v && !/^https?:\/\//i.test(v)) { showToast('Use a full https:// address'); return; }
   try { if (v) localStorage.setItem('waveroom.publicUrl', v); else localStorage.removeItem('waveroom.publicUrl'); } catch {}
-  $('sharePillText').textContent = publicBase() ? 'LAN + tunnel' : 'Share room';
+  renderHealth();
   $('copyPublicLinkBtn').disabled = !publicBase();
 });
 $('sharePillBtn').onclick = () => togglePopover('sharePopover');
+$('healthPillBtn').onclick = () => togglePopover('healthPopover');
+$('shareMenuBtn').onclick = () => togglePopover('shareMenu');
+$('reactMenuBtn').onclick = () => togglePopover('reactMenu');
+$('appsMenuBtn').onclick = () => togglePopover('hostAppStrip');
 
 // -------------------- Desktop app (Tauri): updates + native links --------------------
+const winApi = (() => { try { return window.__TAURI__ && window.__TAURI__.window && window.__TAURI__.window.getCurrentWindow(); } catch { return null; } })();
 const RELEASES_URL = 'https://github.com/MehulK-techie/Waveroom/releases';
 const TAURI = window.__TAURI__;
 let pendingUpdate = null;
@@ -3180,6 +3563,16 @@ async function applyUpdate() {
 if (TAURI) {
   document.body.classList.add('is-desktop');
   $('appFooter').classList.remove('hidden');
+  $('titlebar').classList.remove('hidden');
+  if (/Mac/i.test(navigator.platform)) document.body.classList.add('os-mac');
+  if (winApi) {
+    const syncMax = () => winApi.isMaximized().then((m) => document.body.classList.toggle('is-maximized', m)).catch(() => {});
+    $('wcMinBtn').onclick = () => winApi.minimize();
+    $('wcMaxBtn').onclick = () => winApi.toggleMaximize().then(syncMax);
+    $('wcCloseBtn').onclick = () => winApi.close();
+    winApi.onResized && winApi.onResized(syncMax);
+    syncMax();
+  }
   [$('installAppBtnLanding'), $('installAppBtnTop')].forEach((b) => b && b.remove());
   if (TAURI.app && TAURI.app.getVersion) TAURI.app.getVersion().then((v) => { $('appVersionText').textContent = `WaveRoom v${v}`; }).catch(() => {});
   $('updateBtn').onclick = () => (pendingUpdate ? applyUpdate() : checkForUpdates(true));
@@ -3212,6 +3605,44 @@ if (resumable && resumable.code && Date.now() - (resumable.at || 0) < 6 * 60 * 6
   $('roomCodeInput').value = presetRoom.toUpperCase();
   $('nameInput').focus();
 }
+
+// -------------------- Remote origin, ICE, tunnel, tooltips, menus --------------------
+if (net.ownOriginRemote) setConnectMode('remote');
+loadIceConfig();
+pollTunnel();
+setInterval(() => { if (!document.hidden) pollTunnel(); }, 6000);
+renderHealth();
+
+// Custom tooltips: move native titles to data-tip so the browser tooltip doesn't double up.
+function tipify(root = document) {
+  root.querySelectorAll('.dock [title], .topbar [title], .lobby-preview-bar [title], .drawer-head [title]').forEach((el) => {
+    el.dataset.tip = el.getAttribute('title');
+    el.removeAttribute('title');
+  });
+}
+tipify();
+
+// Share menu: close after picking an action; the Share button hides when nothing can be shared.
+$('shareMenu').addEventListener('click', (e) => {
+  if (e.target.closest('#localMovieLabel')) return;
+  if (e.target.closest('.menu-item')) closePopovers();
+});
+$('movieFileInput').addEventListener('change', () => closePopovers());
+$('hostAppStrip').addEventListener('click', (e) => { if (e.target.closest('.app-chip')) closePopovers(); });
+$('reactMenu').addEventListener('click', (e) => { if (e.target.closest('.react-btn')) closePopovers(); });
+const shareMenuObserver = new MutationObserver(() => {
+  const items = [...$('shareMenu').querySelectorAll('.menu-item')];
+  $('shareMenuBtn').classList.toggle('hidden', items.every((el) => el.classList.contains('hidden')));
+  $('shareMenuBtn').classList.toggle('sharing', !$('stopStreamBtn').classList.contains('hidden'));
+});
+shareMenuObserver.observe($('shareMenu'), { attributes: true, subtree: true, attributeFilter: ['class'] });
+
+// Zero counters stay hidden on the dock.
+document.querySelectorAll('.dock .tab-count').forEach((el) => {
+  const sync = () => el.classList.toggle('is-zero', el.textContent.trim() === '0');
+  new MutationObserver(sync).observe(el, { childList: true, characterData: true, subtree: true });
+  sync();
+});
 
 // -------------------- PWA Install --------------------
 if ('serviceWorker' in navigator) {

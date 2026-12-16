@@ -1,5 +1,23 @@
 'use strict';
 
+// Optional .env next to the server (or in WAVEROOM_DATA_DIR): KEY=value lines. Real environment variables win.
+(function loadDotEnv() {
+  for (const dir of [process.env.WAVEROOM_DATA_DIR, process.cwd(), __dirname]) {
+    if (!dir) continue;
+    try {
+      const text = require('fs').readFileSync(require('path').join(dir, '.env'), 'utf8');
+      for (const line of text.split(/\r?\n/)) {
+        const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/i);
+        if (!m || line.trim().startsWith('#')) continue;
+        let v = m[2];
+        if (/^(["']).*\1$/.test(v)) v = v.slice(1, -1);
+        if (process.env[m[1]] === undefined) process.env[m[1]] = v;
+      }
+      return;
+    } catch {}
+  }
+})();
+
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
@@ -22,7 +40,8 @@ const CLOUD_MODE = String(process.env.CLOUD_MODE || 'false').toLowerCase() === '
 const DATA_DIR = process.env.WAVEROOM_DATA_DIR || __dirname;
 const CERTS_DIR = path.join(DATA_DIR, 'certs');
 // Optional public relay / tunnel URL (e.g. a Cloudflare Tunnel) shown in the Share Room pill.
-const PUBLIC_URL = String(process.env.WAVEROOM_PUBLIC_URL || '').trim().replace(/\/+$/, '');
+const tunnel = require('./tunnel');
+const { getIceConfig } = require('./ice');
 const APP_VERSION = (() => {
   try { return require('./package.json').version; } catch { return process.env.WAVEROOM_VERSION || 'dev'; }
 })();
@@ -187,6 +206,24 @@ app.get('/api/rooms', (_req, res) => {
   res.json({ rooms: list });
 });
 
+app.get('/api/ice-servers', async (_req, res) => {
+  try {
+    res.json(await getIceConfig());
+  } catch (err) {
+    res.json({ iceServers: [{ urls: ['stun:stun.l.google.com:19302'] }], relay: false, provider: 'none', ttl: 0 });
+  }
+});
+
+app.get('/api/tunnel', (_req, res) => res.json(tunnel.info()));
+// Go-Online.bat (or any local helper) can register the public URL of a tunnel it started.
+app.post('/api/tunnel', express.json(), (req, res) => {
+  const ip = req.socket.remoteAddress || '';
+  if (!/^(::1|127\.0\.0\.1|::ffff:127\.0\.0\.1)$/.test(ip) || req.headers['x-forwarded-for']) {
+    return res.status(403).json({ ok: false });
+  }
+  res.json({ ok: tunnel.setUrl(req.body && req.body.url, 'registered'), ...tunnel.info() });
+});
+
 app.get('/api/server-info', async (req, res) => {
   const liveIps = getLanIPs();
   const primaryIp = liveIps[0]?.address || '127.0.0.1';
@@ -219,7 +256,8 @@ app.get('/api/server-info', async (req, res) => {
     lanUrl: lanHttpsUrl,
     lanHttpUrl,
     qrDataUrl,
-    publicUrl: PUBLIC_URL ? `${PUBLIC_URL}${roomCode ? `/?room=${roomCode}` : ''}` : '',
+    publicUrl: tunnel.info().url ? `${tunnel.info().url}${roomCode ? `/?room=${roomCode}` : ''}` : '',
+    tunnel: tunnel.info(),
     desktop: process.env.WAVEROOM_DESKTOP === '1',
     version: APP_VERSION,
     platform: mediaBridge.PLATFORM,
@@ -307,9 +345,21 @@ function canModerate(actor, target) {
   return Boolean(actor.isCoHost && !target.isHost && !target.isCoHost);
 }
 
+// A peer counts as remote when it did not connect from this machine or a private network, or came in through
+// a tunnel / reverse proxy (which adds forwarding headers). Drives TURN use and the adaptive remote bitrate.
+function isPrivateAddress(addr) {
+  const a = String(addr || '').replace(/^::ffff:/, '');
+  return a === '::1' || /^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a) || /^f[cd]/i.test(a) || /^fe80/i.test(a);
+}
+function isRemoteRequest(req) {
+  const h = (req && req.headers) || {};
+  if (h['cf-connecting-ip'] || h['x-forwarded-for'] || h['x-real-ip']) return true;
+  return !isPrivateAddress(req && req.socket && req.socket.remoteAddress);
+}
+
 function makePeer(id, name, ws, isHost = false) {
   return {
-    id, name, ws, isHost, isCoHost: false, isDj: isHost,
+    id, name, ws, isHost, remote: Boolean(ws && ws._remote), isCoHost: false, isDj: isHost,
     camOn: false, micOn: false, handRaised: false, handRaisedAt: 0,
     pingMs: 0, pocketMode: false, lipSyncMs: 0
   };
@@ -350,6 +400,7 @@ function broadcastRoomState(room) {
       name: peer.name,
       isHost: peer.isHost,
       isCoHost: peer.isCoHost,
+      remote: Boolean(peer.remote),
       isDj: peer.isDj,
       isPresenter: peer.id === room.presenterId,
       camOn: peer.camOn,
@@ -466,7 +517,8 @@ setInterval(async () => {
 }, 4500);
 
 function attachSocketHandlers(wssInstance) {
-  wssInstance.on('connection', (ws) => {
+  wssInstance.on('connection', (ws, req) => {
+    ws._remote = isRemoteRequest(req);
     const peerId = crypto.randomBytes(6).toString('hex');
     let activeRoom = null;
     let selfPeer = null;
@@ -496,7 +548,7 @@ function attachSocketHandlers(wssInstance) {
       }
 
       // Notify all existing peers so both Presenter (for screen stream) and Call peers connect cleanly
-      broadcastToRoom(room, { type: 'peer-joined', peerId, name: selfPeer.name }, peerId);
+      broadcastToRoom(room, { type: 'peer-joined', peerId, name: selfPeer.name, remote: Boolean(selfPeer.remote) }, peerId);
     }
 
     sendJSON(ws, { type: 'welcome', peerId, platform: mediaBridge.PLATFORM });
@@ -1294,6 +1346,7 @@ if (process.env.WAVEROOM_EXIT_ON_STDIN_CLOSE === '1') {
   process.stdin.on('error', () => process.exit(0));
   process.stdin.resume();
 }
+process.on('exit', () => tunnel.stop());
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(0));
 
 httpServer.on('error', (err) => {
@@ -1304,6 +1357,7 @@ httpServer.on('error', (err) => {
 });
 
 httpServer.listen(HTTP_PORT, '0.0.0.0', async () => {
+  tunnel.start({ port: HTTP_PORT });
   if (CLOUD_MODE) {
     console.log(`WaveRoom Cloud running on http://0.0.0.0:${HTTP_PORT}`);
   } else if (process.env.WAVEROOM_DESKTOP === '1') {

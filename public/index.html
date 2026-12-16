@@ -7,23 +7,54 @@
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="apple-touch-icon" href="/icon.svg" />
-  <meta name="theme-color" content="#090a0d" />
+  <meta name="theme-color" content="#08090c" />
+  <meta name="color-scheme" content="dark" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="mobile-web-app-capable" content="yes" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div id="toastStack" class="toast-stack"></div>
+  <!-- DESKTOP TITLEBAR (only inside the WaveRoom desktop app) -->
+  <header id="titlebar" class="titlebar hidden" data-tauri-drag-region>
+    <div class="tb-brand" data-tauri-drag-region>
+      <span class="tb-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M4 12v-2m4 5V9m4 8V7m4 7v-4m4 3v-2"/></svg>
+      </span>
+      <span class="tb-title" data-tauri-drag-region>WaveRoom</span>
+      <span id="tbRoomLabel" class="tb-room" data-tauri-drag-region></span>
+    </div>
+    <div class="tb-spacer" data-tauri-drag-region></div>
+    <!-- Version + 1-click updates -->
+    <div id="appFooter" class="tb-update hidden">
+      <span id="appVersionText">WaveRoom desktop</span>
+      <button id="updateBtn" class="tb-link" type="button">Check for updates</button>
+      <span id="updateStatus" class="tb-status"></span>
+    </div>
+    <div class="tb-controls">
+      <button id="wcMinBtn" class="wc-btn" type="button" aria-label="Minimize" tabindex="-1">
+        <svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg>
+      </button>
+      <button id="wcMaxBtn" class="wc-btn" type="button" aria-label="Maximize" tabindex="-1">
+        <svg viewBox="0 0 12 12"><rect x="2.25" y="2.25" width="7.5" height="7.5" rx="1"/></svg>
+      </button>
+      <button id="wcCloseBtn" class="wc-btn wc-close" type="button" aria-label="Close" tabindex="-1">
+        <svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7m0-7l-7 7"/></svg>
+      </button>
+    </div>
+  </header>
 
+  <div id="toastStack" class="toast-stack" role="status" aria-live="polite"></div>
+
+  <div class="app-viewport">
   <!-- LANDING VIEW -->
-  <main id="landingView" class="landing">
+  <main id="landingView" class="view landing">
     <div class="landing-shell">
-      <div class="landing-card">
+      <div class="landing-card surface">
         <div class="brand-lockup">
           <div class="brand-left">
             <div class="brand-mark">
-              <svg viewBox="0 0 24 24" fill="none" stroke="#f4f4f5" stroke-width="2.1" stroke-linecap="round">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
                 <path d="M4 12v-2m4 5V9m4 8V7m4 7v-4m4 3v-2"/>
               </svg>
             </div>
@@ -32,24 +63,29 @@
           <button id="installAppBtnLanding" class="btn btn-secondary btn-xs hidden">Install app</button>
         </div>
 
-        <p class="brand-sub">Lossless audio, screen cinema, video calls, collaborative queue, and headset playback sync.</p>
+        <h1 class="landing-title">Start or join a room</h1>
+        <p class="brand-sub">Lossless audio, screen cinema, video calls, a shared Music Jam and headset playback sync.</p>
 
         <!-- 2 Connection Modes: Same Wi-Fi (LAN) vs Remote Network -->
-        <div class="mode-switch">
+        <div class="mode-switch" role="tablist" aria-label="Connection mode">
           <button id="modeLanBtn" class="mode-btn active" type="button">
-            <div class="mode-title">
+            <span class="mode-icon">
               <svg class="ic" viewBox="0 0 24 24"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
-              <span>Same Wi-Fi (LAN)</span>
-            </div>
-            <div class="mode-desc">48 kHz lossless · &lt;20 ms</div>
+            </span>
+            <span class="mode-text">
+              <span class="mode-title">Same Wi-Fi (LAN)</span>
+              <span class="mode-desc">48 kHz lossless · &lt;20 ms</span>
+            </span>
           </button>
 
           <button id="modeNetBtn" class="mode-btn" type="button">
-            <div class="mode-title">
+            <span class="mode-icon">
               <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-              <span>Remote Network</span>
-            </div>
-            <div class="mode-desc">Any Wi-Fi or mobile data</div>
+            </span>
+            <span class="mode-text">
+              <span class="mode-title">Remote Network</span>
+              <span class="mode-desc">Any Wi-Fi or mobile data</span>
+            </span>
           </button>
         </div>
 
@@ -68,17 +104,20 @@
           <input id="nameInput" class="input" type="text" placeholder="Your name" maxlength="24" autocomplete="off" />
         </div>
 
-        <button id="createRoomBtn" class="btn btn-brand btn-full">Create new room</button>
+        <button id="createRoomBtn" class="btn btn-brand btn-lg btn-full">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+          <span>Create new room</span>
+        </button>
 
-        <div class="divider">or join an existing room</div>
+        <div class="divider">or join with a code</div>
 
         <div class="join-row">
-          <input id="roomCodeInput" class="input code-input" type="text" placeholder="ABCD" maxlength="8" autocomplete="off" />
-          <button id="joinRoomBtn" class="btn btn-secondary">Join room</button>
+          <input id="roomCodeInput" class="input code-input" type="text" placeholder="ABCD" maxlength="8" autocomplete="off" aria-label="Room code" />
+          <button id="joinRoomBtn" class="btn btn-secondary">Join</button>
         </div>
       </div>
 
-      <div id="liveRoomsCard" class="live-rooms-card hidden">
+      <div id="liveRoomsCard" class="live-rooms-card surface hidden">
         <div class="live-rooms-head">
           <span>Active rooms on your Wi-Fi</span>
           <button id="refreshRoomsBtn" class="btn btn-ghost btn-xs" type="button">Refresh</button>
@@ -89,49 +128,89 @@
   </main>
 
   <!-- PRE-JOIN GREEN ROOM -->
-  <main id="lobbyView" class="landing hidden">
-    <div class="lobby-card">
-      <div class="lobby-preview">
-        <video id="lobbyVideo" playsinline autoplay muted></video>
-        <div id="lobbyCamOff" class="lobby-cam-off">Camera is off</div>
-        <div class="lobby-preview-bar">
-          <button id="lobbyMicBtn" class="btn btn-secondary btn-sm" type="button" title="Microphone (Ctrl/Cmd+D)">
-            <svg class="ic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2m7 9v3"/></svg>
-            <span>Mic on</span>
-          </button>
-          <button id="lobbyCamBtn" class="btn btn-secondary btn-sm" type="button" title="Camera (Ctrl/Cmd+E)">
-            <svg class="ic" viewBox="0 0 24 24"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
-            <span>Cam on</span>
-          </button>
+  <main id="lobbyView" class="view lobby hidden">
+    <div class="lobby-grid">
+      <section class="lobby-stage">
+        <div class="lobby-preview">
+          <video id="lobbyVideo" playsinline autoplay muted></video>
+          <div id="lobbyCamOff" class="lobby-cam-off">
+            <div id="lobbyAvatar" class="avatar-xl">?</div>
+            <span>Camera is off</span>
+          </div>
+          <div class="lobby-name-tag"><span id="lobbyNameTag">You</span></div>
+          <div class="lobby-preview-bar">
+            <button id="lobbyMicBtn" class="round-btn" type="button" title="Microphone (Ctrl/Cmd+D)">
+              <svg class="ic ic-on" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2m7 9v3"/></svg>
+              <svg class="ic ic-off" viewBox="0 0 24 24"><line x1="2" y1="2" x2="22" y2="22"/><path d="M18.89 13.23A7 7 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+              <span class="sr-only">Mic on</span>
+            </button>
+            <button id="lobbyCamBtn" class="round-btn" type="button" title="Camera (Ctrl/Cmd+E)">
+              <svg class="ic ic-on" viewBox="0 0 24 24"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+              <svg class="ic ic-off" viewBox="0 0 24 24"><path d="M16 16v1a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2m5.66 0H14a2 2 0 0 1 2 2v3.34l1 1L23 7v10"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+              <span class="sr-only">Cam on</span>
+            </button>
+          </div>
         </div>
-      </div>
-      <div class="lobby-side">
-        <div class="section-head"><span id="lobbyTitle">Ready to join?</span></div>
+        <div class="lobby-meter" title="Microphone level">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2m7 9v3"/></svg>
+          <canvas id="lobbyWave" class="lobby-wave" aria-hidden="true"></canvas>
+          <div class="mic-meter"><div id="lobbyMicLevel" class="mic-meter-fill"></div></div>
+        </div>
+      </section>
+
+      <aside class="lobby-side surface">
+        <div class="lobby-eyebrow">
+          <span id="lobbyModePill" class="status-pill"><span class="status-dot"></span><span>Same Wi-Fi</span></span>
+        </div>
+        <h1 id="lobbyTitle" class="lobby-title">Ready to join?</h1>
         <p id="lobbySub" class="lobby-sub">Check your camera and microphone before you go in.</p>
-        <div class="mic-meter" title="Microphone level"><div id="lobbyMicLevel" class="mic-meter-fill"></div></div>
-        <div class="field">
-          <label for="lobbyMicSelect">Microphone</label>
-          <select id="lobbyMicSelect" class="select select-full" data-device-kind="audioinput"></select>
+
+        <div class="room-ticket">
+          <div class="ticket-meta">
+            <span class="ticket-label">Room code</span>
+            <span id="lobbyRoomCode" class="ticket-code">NEW</span>
+          </div>
+          <button id="lobbyCopyInviteBtn" class="btn btn-secondary btn-sm" type="button">
+            <svg class="ic" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+            <span>Copy invite</span>
+          </button>
         </div>
-        <div class="field">
-          <label for="lobbyCamSelect">Camera</label>
-          <select id="lobbyCamSelect" class="select select-full" data-device-kind="videoinput"></select>
+
+        <div class="device-fields">
+          <div class="field field-compact">
+            <label for="lobbyMicSelect">Microphone</label>
+            <select id="lobbyMicSelect" class="select select-full" data-device-kind="audioinput"></select>
+          </div>
+          <div class="field field-compact">
+            <label for="lobbyCamSelect">Camera</label>
+            <select id="lobbyCamSelect" class="select select-full" data-device-kind="videoinput"></select>
+          </div>
+          <div class="field field-compact">
+            <label for="lobbySpeakerSelect">Speaker</label>
+            <div class="select-with-btn">
+              <select id="lobbySpeakerSelect" class="select select-full" data-device-kind="audiooutput"></select>
+              <button id="lobbyTestSpeakerBtn" class="btn btn-secondary btn-sm" type="button" title="Play a short chime on this speaker">
+                <svg class="ic" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+                <span>Test</span>
+              </button>
+            </div>
+          </div>
         </div>
-        <div class="field">
-          <label for="lobbySpeakerSelect">Speaker</label>
-          <select id="lobbySpeakerSelect" class="select select-full" data-device-kind="audiooutput"></select>
-        </div>
+
         <div id="lobbyNotice" class="lobby-notice hidden"></div>
-        <button id="lobbyJoinBtn" class="btn btn-brand btn-full" type="button">Join now</button>
-        <button id="lobbyBackBtn" class="btn btn-ghost btn-full" type="button" style="margin-top:6px;height:32px;">Back</button>
-      </div>
+        <button id="lobbyJoinBtn" class="btn btn-brand btn-lg btn-full" type="button">Join now</button>
+        <button id="lobbyBackBtn" class="link-btn" type="button">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M19 12H5m7-7-7 7 7 7"/></svg>
+          <span>Back</span>
+        </button>
+      </aside>
     </div>
   </main>
 
   <!-- WAITING ROOM -->
-  <main id="waitingView" class="landing hidden">
-    <div class="landing-card waiting-card">
-      <div class="waiting-pulse"></div>
+  <main id="waitingView" class="view landing hidden">
+    <div class="landing-card surface waiting-card">
+      <div class="waiting-pulse"><span></span></div>
       <h2>Waiting for the host</h2>
       <p id="waitingText" class="lobby-sub">You'll join as soon as the host lets you in.</p>
       <button id="waitingCancelBtn" class="btn btn-secondary btn-sm" type="button">Leave</button>
@@ -139,35 +218,20 @@
   </main>
 
   <!-- ROOM WORKSPACE -->
-  <section id="roomView" class="room-shell hidden">
+  <section id="roomView" class="view room-shell hidden">
     <header class="topbar">
       <div class="topbar-left">
-        <div class="brand-mark" style="width:28px;height:28px;">
-          <svg viewBox="0 0 24 24" fill="none" stroke="#f4f4f5" stroke-width="2.1" stroke-linecap="round">
-            <path d="M4 12v-2m4 5V9m4 8V7m4 7v-4m4 3v-2"/>
-          </svg>
-        </div>
-
-        <button id="roomCodeChip" class="room-code-btn" title="Copy room link">
-          <span id="roomCodeDisplay">----</span>
-          <svg class="ic" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-        </button>
-
-        <div class="meta-pill">
-          <span id="statusDot" class="status-dot idle"></span>
-          <span id="codecStatusText">Standby</span>
-        </div>
-
-        <div id="sessionTimerPill" class="meta-pill">00:00</div>
-        <div id="pingPill" class="meta-pill">-- ms</div>
-
-        <div class="pop-anchor">
-          <button id="sharePillBtn" class="share-pill" type="button" title="Share room: LAN and tunnel links">
-            <svg class="ic" viewBox="0 0 24 24"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
-            <span id="sharePillText">Share room</span>
+        <div class="code-group">
+          <button id="roomCodeChip" class="room-code-btn" title="Copy room link">
+            <span id="roomCodeDisplay">----</span>
+            <svg class="ic" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
           </button>
+          <div class="pop-anchor">
+            <button id="sharePillBtn" class="icon-btn" type="button" title="Invite: QR code, LAN and tunnel links">
+              <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v.01M14 20h.01M17 20h4v-3"/></svg>
+            </button>
           <div id="sharePopover" class="popover share-popover hidden">
-            <div class="section-head"><span>Share room</span><span class="role-tag" id="sharePopoverCode">----</span></div>
+            <div class="section-head"><span>Invite to room</span><span class="role-tag" id="sharePopoverCode">----</span></div>
             <div class="invite-row">
               <img id="qrImg" alt="Room QR code" />
               <div class="invite-meta">
@@ -186,30 +250,98 @@
               <input id="publicUrlInput" class="input input-sm" type="url" placeholder="https://xxxx.trycloudflare.com" autocomplete="off" />
               <button id="copyPublicLinkBtn" class="btn btn-secondary btn-xs" type="button">Copy</button>
             </div>
-            <div id="publicUrlHint" class="invite-sub">Set WAVEROOM_PUBLIC_URL or paste your tunnel address to invite people outside your Wi-Fi.</div>
+            <div id="publicUrlHint" class="invite-sub">Run Go-Online.bat or set PUBLIC_URL / WAVEROOM_TUNNEL=quick in .env to invite people outside your Wi-Fi.</div>
+          </div>
+          </div>
+        </div>
+        <div id="sessionTimerPill" class="timer-pill">00:00</div>
+      </div>
+
+      <div class="topbar-center">
+        <div class="pop-anchor">
+          <button id="healthPillBtn" class="health-pill" type="button" title="Stream &amp; network health">
+            <span id="statusDot" class="status-dot idle"></span>
+            <span id="codecStatusText">Standby</span>
+            <span class="hp-sep"></span>
+            <span id="pingPill" class="hp-mono">-- ms</span>
+            <span class="hp-sep hp-wide"></span>
+            <span id="sharePillText" class="hp-mono hp-wide">LAN</span>
+            <span class="hp-sep hp-host hp-wide hidden"></span>
+            <span id="healthRateText" class="hp-mono hp-host hp-wide hidden">12 Mbps · 60 fps</span>
+            <svg class="ic ic-chev" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+          <div id="healthPopover" class="popover health-popover hidden">
+            <div class="section-head"><span>Stream &amp; network</span><span id="healthModeTag" class="role-tag">LAN</span></div>
+            <dl id="diagList" class="diag-list"></dl>
+
+            <!-- Host: encoding controls -->
+            <div id="hostQualityGroup" class="pop-section hidden">
+              <div class="share-label">Quality mode</div>
+              <div id="qualityModeSeg" class="mode-seg" role="radiogroup" aria-label="Quality mode">
+                <button type="button" role="radio" data-qmode="auto">Auto Adaptive</button>
+                <button type="button" role="radio" data-qmode="lossless">Force Lossless</button>
+                <button type="button" role="radio" data-qmode="saver">Data Saver</button>
+              </div>
+              <div id="qualityModeHint" class="mode-hint"></div>
+              <div class="share-label" style="margin-top:4px;">LAN ceiling</div>
+              <div class="pop-row">
+                <select id="qualitySelect" class="select" title="Maximum video bitrate">
+                  <option value="12" selected>12 Mbps</option>
+                  <option value="8">8 Mbps</option>
+                  <option value="4">4 Mbps</option>
+                  <option value="1.5">1.5 Mbps</option>
+                </select>
+                <select id="contentHintSelect" class="select" title="Encoding priority">
+                  <option value="motion" selected>60 fps motion</option>
+                  <option value="detail">Sharp text</option>
+                </select>
+              </div>
+              <label class="toggle-row">
+                <span>Lossless PCM audio</span>
+                <input id="pcmBoostToggle" type="checkbox" class="switch" checked />
+              </label>
+              <button id="resyncBtn" class="btn btn-secondary btn-sm btn-full">
+                <svg class="ic" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+                <span>Resync everyone</span>
+              </button>
+            </div>
+
+            <!-- Guest: playback controls -->
+            <div id="guestAudioGroup" class="pop-section hidden">
+              <div class="share-label">Your playback</div>
+              <div class="slider-row">
+                <span>Volume</span>
+                <input id="volumeSlider" type="range" min="0" max="120" value="100" />
+              </div>
+              <div class="slider-row" title="Delay audio to align with Bluetooth headphones">
+                <span>BT offset</span>
+                <input id="lipSyncSlider" type="range" min="0" max="300" step="10" value="0" />
+                <span id="lipSyncVal" class="hp-mono">0ms</span>
+              </div>
+              <button id="pocketModeBtn" class="btn btn-secondary btn-sm btn-full hidden">Audio only (save data)</button>
+            </div>
           </div>
         </div>
       </div>
 
       <div class="topbar-right">
         <button id="installAppBtnTop" class="btn btn-secondary btn-sm hidden">Install app</button>
-        <button id="pocketModeBtn" class="btn btn-secondary btn-sm hidden">Audio only</button>
-        <select id="layoutSelect" class="select" title="Layout">
+        <div class="segmented" role="radiogroup" aria-label="Layout">
+          <button class="seg-btn" type="button" data-layout="auto" role="radio">Auto</button>
+          <button class="seg-btn" type="button" data-layout="grid" role="radio">Grid</button>
+        </div>
+        <select id="layoutSelect" class="hidden" aria-hidden="true" tabindex="-1">
           <option value="auto">Auto layout</option>
           <option value="grid">Grid</option>
           <option value="spotlight">Spotlight</option>
         </select>
-        <button id="sidebarToggleBtn" class="btn btn-ghost btn-sm" title="Toggle sidebar">
-          <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/></svg>
-        </button>
-        <button id="fullscreenBtn" class="btn btn-ghost btn-sm" title="Fullscreen (F)">
+        <button id="fullscreenBtn" class="icon-btn" title="Fullscreen (F)">
           <svg class="ic" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
         </button>
-        <button id="leaveBtn" class="btn btn-danger btn-sm">Leave</button>
       </div>
     </header>
 
-    <div id="workspaceGrid" class="workspace">
+    <div id="workspaceGrid" class="workspace sidebar-collapsed">
       <!-- STAGE COLUMN -->
       <div class="stage-col">
         <div id="cinemaBox" class="stage">
@@ -223,6 +355,9 @@
           </div>
 
           <div id="audioOnlyStage" class="audio-card hidden">
+            <div class="np-art" aria-hidden="true">
+              <span></span><span></span><span></span><span></span><span></span>
+            </div>
             <div class="audio-badge">
               <span class="status-dot"></span>
               <span id="audioStageSpec">48 kHz · 16-bit PCM</span>
@@ -232,8 +367,11 @@
           </div>
 
           <div id="stagePlaceholder" class="stage-empty">
+            <div class="stage-empty-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 12v-2m4 5V9m4 8V7m4 7v-4m4 3v-2"/></svg>
+            </div>
             <h2 id="placeholderTitle">Soundstage ready</h2>
-            <p id="placeholderDesc">Share your screen, stream lossless audio, turn on camera/mic, or add tracks to the Queue.</p>
+            <p id="placeholderDesc">Share your screen, stream lossless audio, turn on camera/mic, or add tracks to the Jam.</p>
             <div id="hostWinTip" class="stage-note">
               In the share picker, select a tab or entire screen and enable <strong>Also share system audio</strong>.
             </div>
@@ -249,22 +387,9 @@
           <div id="reactionCorner" class="reaction-corner"></div>
         </div>
 
-        <!-- GOOGLE MEET PARTICIPANT FILMSTRIP -->
+        <!-- PARTICIPANT FILMSTRIP -->
         <div id="meetStrip" class="meet-strip hidden"></div>
         <div id="callAudio" class="hidden" aria-hidden="true"></div>
-
-        <!-- HOST QUICK APP STRIP -->
-        <div id="hostAppStrip" class="app-strip hidden">
-          <span class="app-strip-label">Open app:</span>
-          <button class="btn btn-secondary btn-xs" data-launch-app="spotify">Spotify</button>
-          <button class="btn btn-secondary btn-xs" data-launch-app="ytmusic">YT Music</button>
-          <button class="btn btn-secondary btn-xs" data-launch-app="youtube">YouTube</button>
-          <button class="btn btn-secondary btn-xs" data-launch-app="applemusic">Apple Music</button>
-          <button class="btn btn-secondary btn-xs" data-launch-app="vlc">VLC</button>
-          <button class="btn btn-secondary btn-xs" data-launch-app="netflix">Netflix</button>
-          <button class="btn btn-secondary btn-xs" data-launch-app="prime">Prime</button>
-          <button class="btn btn-secondary btn-xs" data-launch-app="hotstar">JioHotstar</button>
-        </div>
 
         <div id="devicePopover" class="popover device-popover hidden">
           <div id="devPopMic" class="field"><label for="dockMicSelect">Microphone</label><select id="dockMicSelect" class="select select-full" data-device-kind="audioinput"></select></div>
@@ -272,60 +397,92 @@
           <div id="devPopCam" class="field"><label for="dockCamSelect">Camera</label><select id="dockCamSelect" class="select select-full" data-device-kind="videoinput"></select></div>
         </div>
 
-        <!-- UNIFIED MEETING & STREAMING CONTROL DOCK -->
-        <div class="dock">
-          <!-- Left: Universal Meet & Share Controls (Mic, Cam, Hand, Share Screen, Audio Only, Local Video) -->
-          <div class="dock-group">
-            <div class="split-btn">
-              <button id="toggleMicBtn" class="btn btn-secondary btn-sm" title="Microphone (Ctrl/Cmd+D, hold Space to talk)">
-                <svg class="ic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2m7 9v3"/></svg>
-                <span>Mic</span>
+        <!-- FLOATING CONTROL DOCK -->
+        <div class="dock-wrap">
+          <div class="dock" role="toolbar" aria-label="Call controls">
+            <div class="dock-group">
+              <div class="split-btn">
+                <button id="toggleMicBtn" class="dock-btn av-btn" title="Microphone (Ctrl/Cmd+D, hold Space to talk)">
+                  <svg class="ic ic-on" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2m7 9v3"/></svg>
+                  <svg class="ic ic-off" viewBox="0 0 24 24"><line x1="2" y1="2" x2="22" y2="22"/><path d="M18.89 13.23A7 7 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+                  <span class="sr-only">Mic</span>
+                </button>
+                <button id="micDevBtn" class="dock-btn caret-btn" type="button" title="Microphone and speaker">
+                  <svg class="ic" viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15"/></svg>
+                </button>
+              </div>
+
+              <div class="split-btn">
+                <button id="toggleCamBtn" class="dock-btn av-btn" title="Camera (Ctrl/Cmd+E)">
+                  <svg class="ic ic-on" viewBox="0 0 24 24"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+                  <svg class="ic ic-off" viewBox="0 0 24 24"><path d="M16 16v1a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2m5.66 0H14a2 2 0 0 1 2 2v3.34l1 1L23 7v10"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+                  <span class="sr-only">Cam</span>
+                </button>
+                <button id="camDevBtn" class="dock-btn caret-btn" type="button" title="Camera">
+                  <svg class="ic" viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15"/></svg>
+                </button>
+              </div>
+
+              <div class="pop-anchor">
+                <button id="shareMenuBtn" class="dock-btn" type="button" title="Share: screen, lossless audio or a local video" aria-haspopup="menu">
+                  <svg class="ic" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8m-4-4v4"/><path d="M9 10.5l3-3 3 3M12 7.5v6"/></svg>
+                  <span class="sr-only">Share</span>
+                  <span class="live-dot" aria-hidden="true"></span>
+                </button>
+                <div id="shareMenu" class="popover popover-up menu-pop hidden" role="menu">
+                  <div class="section-head"><span>Share to the room</span></div>
+                  <button id="shareScreenBtn" class="menu-item" type="button" role="menuitem">
+                    <svg class="ic" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>
+                    <span class="mi-text"><span>Share screen</span><small>Screen or tab with system audio, up to 60 fps</small></span>
+                  </button>
+                  <button id="shareLosslessBtn" class="menu-item hidden" type="button" role="menuitem">
+                    <svg class="ic" viewBox="0 0 24 24"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>
+                    <span class="mi-text"><span>Audio only</span><small>Lossless 48 kHz PCM, no video</small></span>
+                  </button>
+                  <label id="localMovieLabel" class="menu-item hidden" role="menuitem">
+                    <svg class="ic" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="2.18"/><path d="M7 2v20M17 2v20M2 12h20"/></svg>
+                    <span class="mi-text"><span>Local video</span><small>Stream a file from this computer</small></span>
+                    <input id="movieFileInput" type="file" accept="video/*" class="hidden" />
+                  </label>
+                  <button id="stopStreamBtn" class="menu-item danger hidden" type="button" role="menuitem">
+                    <svg class="ic" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+                    <span class="mi-text"><span>Stop share</span><small>End what you're presenting</small></span>
+                  </button>
+                </div>
+              </div>
+
+              <button id="raiseHandBtn" class="dock-btn" title="Raise hand (Ctrl/Cmd+Alt+H)">
+                <svg class="ic" viewBox="0 0 24 24"><path d="M18 11V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v0"/><path d="M14 10V4a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v2"/><path d="M10 10.5V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>
+                <span class="sr-only">Hand</span>
               </button>
-              <button id="micDevBtn" class="btn btn-secondary btn-sm caret-btn" type="button" title="Microphone and speaker">^</button>
-            </div>
 
-            <div class="split-btn">
-              <button id="toggleCamBtn" class="btn btn-secondary btn-sm" title="Camera (Ctrl/Cmd+E)">
-                <svg class="ic" viewBox="0 0 24 24"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
-                <span>Cam</span>
+              <div class="pop-anchor">
+                <button id="reactMenuBtn" class="dock-btn" type="button" title="Send a reaction">
+                  <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>
+                </button>
+                <div id="reactMenu" class="popover popover-up react-pop hidden">
+                  <button class="react-btn" type="button" data-react="👍">👍</button>
+                  <button class="react-btn" type="button" data-react="👏">👏</button>
+                  <button class="react-btn" type="button" data-react="🔥">🔥</button>
+                  <button class="react-btn" type="button" data-react="😂">😂</button>
+                  <button class="react-btn" type="button" data-react="❤️">❤️</button>
+                  <button class="react-btn" type="button" data-react="🎉">🎉</button>
+                </div>
+              </div>
+
+              <button id="pttBtn" class="dock-btn dock-btn-text hidden" title="Hold the button or Space to speak">PTT</button>
+
+              <button id="recordBtn" class="dock-btn" type="button" title="Record the call to a local file (clips: Clips tab)">
+                <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5" fill="currentColor"/></svg>
+                <span class="sr-only">Rec</span>
               </button>
-              <button id="camDevBtn" class="btn btn-secondary btn-sm caret-btn" type="button" title="Camera">^</button>
-            </div>
 
-            <button id="raiseHandBtn" class="btn btn-secondary btn-sm" title="Raise hand (Ctrl/Cmd+Alt+H)">
-              <svg class="ic" viewBox="0 0 24 24"><path d="M18 11V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v0"/><path d="M14 10V4a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v2"/><path d="M10 10.5V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>
-              <span>Hand</span>
-            </button>
-
-            <button id="shareScreenBtn" class="btn btn-brand btn-sm">
-              <svg class="ic" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>
-              <span>Share screen</span>
-            </button>
-
-            <button id="shareLosslessBtn" class="btn btn-secondary btn-sm hidden">
-              <svg class="ic" viewBox="0 0 24 24"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>
-              <span>Audio only</span>
-            </button>
-
-            <label id="localMovieLabel" class="btn btn-secondary btn-sm hidden" style="cursor:pointer;">
-              <svg class="ic" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="2.18"/><path d="M7 2v20M17 2v20M2 12h20"/></svg>
-              <span>Local video</span>
-              <input id="movieFileInput" type="file" accept="video/*" class="hidden" />
-            </label>
-
-            <button id="stopStreamBtn" class="btn btn-danger btn-sm hidden">Stop share</button>
-
-            <button id="recordBtn" class="btn btn-secondary btn-sm" type="button" title="Record the call to a local file (clips: Clips tab)">
-              <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5" fill="currentColor"/></svg>
-              <span>Rec</span>
-            </button>
-
-            <div class="pop-anchor">
-              <button id="hostControlsBtn" class="btn btn-secondary btn-sm hidden" type="button">
-                <svg class="ic" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-                <span>Host</span>
-                <span id="waitingBadge" class="count-badge hidden">0</span>
-              </button>
+              <div class="pop-anchor">
+                <button id="hostControlsBtn" class="dock-btn hidden" type="button" title="Host controls">
+                  <svg class="ic" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                  <span class="sr-only">Host</span>
+                  <span id="waitingBadge" class="count-badge dock-badge hidden">0</span>
+                </button>
               <div id="hostControlsPopover" class="popover popover-up hidden">
                 <div class="section-head"><span>Host controls</span><span id="hostRoleTag" class="role-tag">Host</span></div>
                 <label class="toggle-row"><span>Lock room</span><input type="checkbox" data-room-setting="locked" /></label>
@@ -342,59 +499,70 @@
                   <button id="clearSpotlightBtn" class="btn btn-ghost btn-xs" type="button">Clear spotlight</button>
                 </div>
               </div>
+              </div>
+
+              <div class="pop-anchor">
+                <button id="appsMenuBtn" class="dock-btn hidden" type="button" title="Media apps: open a player on the host computer">
+                  <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+                </button>
+                <!-- HOST QUICK APPS -->
+                <div id="hostAppStrip" class="popover popover-up apps-pop hidden">
+                  <div class="section-head"><span>Open on this computer</span></div>
+                  <div class="apps-grid">
+                    <button class="app-chip" type="button" data-launch-app="spotify">Spotify</button>
+                    <button class="app-chip" type="button" data-launch-app="ytmusic">YT Music</button>
+                    <button class="app-chip" type="button" data-launch-app="youtube">YouTube</button>
+                    <button class="app-chip" type="button" data-launch-app="applemusic">Apple Music</button>
+                    <button class="app-chip" type="button" data-launch-app="vlc">VLC</button>
+                    <button class="app-chip" type="button" data-launch-app="netflix">Netflix</button>
+                    <button class="app-chip" type="button" data-launch-app="prime">Prime</button>
+                    <button class="app-chip" type="button" data-launch-app="hotstar">JioHotstar</button>
+                  </div>
+                </div>
+              </div>
+
+              <button id="leaveBtn" class="dock-btn leave-btn" title="Leave the room">
+                <svg class="ic" viewBox="0 0 24 24"><path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-3.33-2.67m-2.67-3.34a19.79 19.79 0 0 1-3.07-8.63A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"/><line x1="23" y1="1" x2="1" y2="23"/></svg>
+                <span class="sr-only">Leave</span>
+              </button>
             </div>
-          </div>
 
-          <!-- Right: Host Encoding Controls OR Guest Audio / BT Sync / Reactions -->
-          <div id="hostQualityGroup" class="dock-group hidden">
-            <select id="qualitySelect" class="select" title="Maximum video bitrate">
-              <option value="12" selected>12 Mbps</option>
-              <option value="8">8 Mbps</option>
-              <option value="4">4 Mbps</option>
-              <option value="1.5">1.5 Mbps</option>
-            </select>
+            <span class="dock-sep" aria-hidden="true"></span>
 
-            <select id="contentHintSelect" class="select" title="Encoding priority">
-              <option value="motion" selected>60 fps motion</option>
-              <option value="detail">Sharp text</option>
-            </select>
-
-            <label class="control-chip" style="cursor:pointer;">
-              <input id="pcmBoostToggle" type="checkbox" checked />
-              <span>Lossless PCM</span>
-            </label>
-
-            <button id="resyncBtn" class="btn btn-secondary btn-sm">Resync</button>
-          </div>
-
-          <div id="guestAudioGroup" class="dock-group hidden">
-            <div class="control-chip">
-              <span>Vol</span>
-              <input id="volumeSlider" type="range" min="0" max="120" value="100" />
+            <div class="dock-group dock-panels" role="tablist" aria-label="Side panels">
+              <button id="tabPeersBtn" class="dock-btn tab-btn" type="button" title="People">
+                <svg class="ic" viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+                <span id="peerCount" class="tab-count">1</span>
+              </button>
+              <button id="tabChatBtn" class="dock-btn tab-btn" type="button" title="Chat">
+                <svg class="ic" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                <span id="chatUnread" class="count-badge dock-badge hidden">0</span>
+              </button>
+              <button id="tabNotesBtn" class="dock-btn tab-btn" type="button" title="Notes &amp; decisions">
+                <svg class="ic" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+              </button>
+              <button id="tabClipsBtn" class="dock-btn tab-btn" type="button" title="Clips &amp; recordings">
+                <svg class="ic" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>
+                <span id="clipCount" class="tab-count hidden">0</span>
+              </button>
+              <button id="tabQueueBtn" class="dock-btn tab-btn" type="button" title="Music Jam: synced queue &amp; headset control">
+                <svg class="ic" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+                <span id="queueCount" class="tab-count">0</span>
+              </button>
             </div>
-            <div class="control-chip" title="Delay audio to align with Bluetooth headphones">
-              <span>BT offset</span>
-              <input id="lipSyncSlider" type="range" min="0" max="300" step="10" value="0" />
-              <span id="lipSyncVal" style="font-family:var(--mono);min-width:34px;">0ms</span>
-            </div>
-            <button id="pttBtn" class="btn btn-secondary btn-sm" title="Hold button or Spacebar to speak">PTT</button>
-            <button class="btn btn-ghost btn-xs" data-react="👍">👍</button>
-            <button class="btn btn-ghost btn-xs" data-react="👏">👏</button>
-            <button class="btn btn-ghost btn-xs" data-react="🔥">🔥</button>
           </div>
         </div>
       </div>
 
-      <!-- STUDIO RAIL -->
-      <aside class="sidebar">
-        <div class="sidebar-tabs">
-          <button id="tabPeersBtn" class="tab-btn active">People <span id="peerCount" class="tab-count">1</span></button>
-          <button id="tabChatBtn" class="tab-btn">Chat <span id="chatUnread" class="count-badge hidden">0</span></button>
-          <button id="tabNotesBtn" class="tab-btn">Notes</button>
-          <button id="tabClipsBtn" class="tab-btn">Clips <span id="clipCount" class="tab-count hidden">0</span></button>
-          <button id="tabQueueBtn" class="tab-btn" title="Music Jam: synced queue">Jam <span id="queueCount" class="tab-count">0</span></button>
-        </div>
-
+      <!-- RIGHT DRAWER -->
+      <aside id="sidebarDrawer" class="sidebar" aria-labelledby="drawerTitle">
+        <div class="drawer-inner">
+          <div class="drawer-head">
+            <h2 id="drawerTitle">People</h2>
+            <button id="sidebarToggleBtn" class="icon-btn" type="button" title="Close panel (Esc)" aria-label="Close panel">
+              <svg class="ic" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
         <!-- PEOPLE -->
         <div id="peersPanel" class="tab-panel">
           <div id="waitingSection" class="rail-section hidden">
@@ -501,19 +669,13 @@
           </form>
           <div id="queueList" class="queue-list"></div>
         </div>
+        </div>
       </aside>
     </div>
   </section>
+  </div>
 
   <div id="peerMenu" class="popover peer-menu hidden" role="menu"></div>
-
-  <!-- Desktop app footer: version + 1-click updates (only shown inside the WaveRoom desktop app) -->
-  <footer id="appFooter" class="app-footer hidden">
-    <span id="appVersionText">WaveRoom desktop</span>
-    <span class="app-footer-sep">·</span>
-    <button id="updateBtn" class="app-footer-btn" type="button">Check for updates</button>
-    <span id="updateStatus" class="app-footer-status"></span>
-  </footer>
 
   <script type="module" src="/app.js"></script>
 </body>
