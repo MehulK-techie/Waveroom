@@ -61,7 +61,7 @@ To run from source instead, you need **[Node.js 18 or newer](https://nodejs.org/
 ### Windows from source (double-click)
 
 1. Download or clone this repository.
-2. Double-click **`Start-WaveRoom.bat`**.
+2. Double-click **`Start-WaveRoom.bat`**. It starts the server hidden (no terminal window; logs go to `logs/`) and opens the app window. Run `Stop-WaveRoom.bat` to stop it.
    - On first run it installs Node.js through `winget` if it is missing (run the file again afterwards), installs packages, and asks once for admin rights to open firewall ports `3443` and `3000` so phones can connect.
    - It then starts the server minimized and opens WaveRoom in an Edge or Chrome app window.
 3. Optional extras:
@@ -154,6 +154,7 @@ You need Node.js 18+, [Rust](https://rustup.rs/) and the [Tauri prerequisites](h
 npm install
 npm run desktop:dev      # run the app in development
 npm run desktop:build    # build installers into src-tauri/target/release/bundle/
+npm run desktop:exe      # Windows: just the NSIS installer (WaveRoom_*_x64-setup.exe)
 ```
 
 `npm run build` bundles the server and web client into `build/server/`, and `npm run fetch:node` downloads a pinned Node.js runtime (checksum-verified against nodejs.org) into `src-tauri/binaries/`. Both run automatically as part of `desktop:build`.

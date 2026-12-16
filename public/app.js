@@ -144,17 +144,32 @@ function startVisualizerLoop() {
 startVisualizerLoop();
 
 // -------------------- UI Helpers --------------------
+// Identical messages never stack: showing one that is already on screen just restarts its timer and nudges it.
+const liveToasts = new Map(); // text -> { el, timer }
 function showToast(text) {
+  text = String(text);
   const stack = $('toastStack');
+  const dismiss = (entry) => {
+    entry.el.classList.add('leaving');
+    setTimeout(() => { entry.el.remove(); if (liveToasts.get(text) === entry) liveToasts.delete(text); }, 220);
+  };
+  const existing = liveToasts.get(text);
+  if (existing && existing.el.isConnected) {
+    clearTimeout(existing.timer);
+    existing.el.classList.remove('leaving', 'bump');
+    void existing.el.offsetWidth;
+    existing.el.classList.add('bump');
+    existing.timer = setTimeout(() => dismiss(existing), 2800);
+    return;
+  }
   while (stack.children.length >= 4) stack.firstChild.remove();
   const el = document.createElement('div');
   el.className = 'toast';
   el.textContent = text;
   stack.appendChild(el);
-  setTimeout(() => {
-    el.classList.add('leaving');
-    setTimeout(() => el.remove(), 220);
-  }, 2800);
+  const entry = { el, timer: 0 };
+  entry.timer = setTimeout(() => dismiss(entry), 2800);
+  liveToasts.set(text, entry);
 }
 
 function spawnReaction(emoji) {
@@ -196,6 +211,7 @@ const net = {
   primaryIp: '',
   remoteHints: new Map(),            // peerId -> true/false from the server's peer-joined message
   path: { direct: 0, relay: 0, rttMs: null },
+  live: null,
   ownOriginRemote: false
 };
 
@@ -243,11 +259,11 @@ function lanCeilingMbps() { return Number($('qualitySelect')?.value || 12); }
 function profileFor(peerId) {
   const ceil = lanCeilingMbps();
   const remote = peerId ? (state.connectMode === 'remote' || peerIsRemote(peerId)) : anyRemote();
-  if (state.qualityMode === 'saver') return { mbps: Math.min(2, ceil), fps: 30, audioKbps: 128, pcm: false, remote, label: 'Data Saver' };
+  if (state.qualityMode === 'saver') return { mbps: Math.min(2.5, ceil), fps: 30, audioKbps: 128, pcm: false, remote, label: 'Data Saver' };
   if (state.qualityMode === 'lossless') return { mbps: ceil, fps: 60, audioKbps: 510, pcm: true, remote, label: 'Lossless' };
   if (remote) {
     const n = Math.max(1, remotePeerIds().length);
-    const mbps = Math.min(ceil, Math.max(1.5, Math.min(6, Math.round((REMOTE_UPLOAD_BUDGET_MBPS / n) * 2) / 2)));
+    const mbps = Math.min(ceil, Math.max(1.5, Math.min(5, Math.round((REMOTE_UPLOAD_BUDGET_MBPS / n) * 2) / 2)));
     return { mbps, fps: 60, audioKbps: 256, pcm: false, remote, label: 'Remote adaptive' };
   }
   return { mbps: ceil, fps: 60, audioKbps: 510, pcm: true, remote, label: 'LAN' };
@@ -300,14 +316,29 @@ function announceStreamAudio() {
 }
 
 // Which path did ICE pick for each connection? Direct P2P, or relayed through TURN?
+const prevBytes = new WeakMap();
 async function samplePaths() {
-  const pcs = [...state.broadcastOutPeers.values(), ...state.callPeers.values()];
-  if (state.broadcastInPc) pcs.push(state.broadcastInPc);
+  const broadcast = new Set([...state.broadcastOutPeers.values(), ...(state.broadcastInPc ? [state.broadcastInPc] : [])]);
+  const pcs = [...broadcast, ...state.callPeers.values()];
   let direct = 0; let relay = 0; let rtt = null;
+  let liveMbps = null; let liveFps = null;
   for (const pc of pcs) {
     if (!pc || pc.connectionState === 'closed' || pc.connectionState === 'new') continue;
     try {
       const stats = await pc.getStats();
+      if (broadcast.has(pc)) {
+        stats.forEach((r) => {
+          if (r.kind !== 'video' || (r.type !== 'outbound-rtp' && r.type !== 'inbound-rtp')) return;
+          const bytes = r.type === 'outbound-rtp' ? r.bytesSent : r.bytesReceived;
+          const prev = prevBytes.get(pc);
+          prevBytes.set(pc, { bytes, t: r.timestamp });
+          if (prev && r.timestamp > prev.t && bytes >= prev.bytes) {
+            const mbps = ((bytes - prev.bytes) * 8) / ((r.timestamp - prev.t) / 1000) / 1e6;
+            liveMbps = Math.max(liveMbps || 0, mbps);
+          }
+          if (typeof r.framesPerSecond === 'number') liveFps = Math.max(liveFps || 0, Math.round(r.framesPerSecond));
+        });
+      }
       let pair = null;
       stats.forEach((r) => { if (r.type === 'transport' && r.selectedCandidatePairId) pair = stats.get(r.selectedCandidatePairId); });
       if (!pair) stats.forEach((r) => { if (r.type === 'candidate-pair' && r.state === 'succeeded' && (r.nominated || r.selected)) pair = r; });
@@ -320,6 +351,7 @@ async function samplePaths() {
     } catch {}
   }
   net.path = { direct, relay, rttMs: rtt };
+  net.live = (liveMbps != null && state.streamMode !== 'idle') ? { mbps: liveMbps, fps: liveFps } : null;
   renderHealth();
 }
 setInterval(() => { if (!$('roomView').classList.contains('hidden')) samplePaths(); }, 3000);
@@ -336,6 +368,7 @@ function inviteUrl(code) {
     const base = tunnelBase();
     return base ? `${base}${room}` : '';
   }
+  if (state.httpsOk === false && state.lanHttpUrl) { try { return `${new URL(state.lanHttpUrl).origin}${room}`; } catch {} }
   if (state.lanUrl) { try { return `${new URL(state.lanUrl).origin}${room}`; } catch {} }
   return `${location.origin}${room}`;
 }
@@ -362,6 +395,15 @@ function renderHealth() {
   const pill = $('healthPillBtn');
   if (!pill) return;
   $('sharePillText').textContent = online ? 'Tunnel Online' : 'LAN Only';
+  // Active screen stats in the pill: Screen · 12 Mbps 60fps · Opus stereo
+  const sharing = state.streamMode === 'screen' || state.streamMode === 'file';
+  let live = sharing && net.live && net.live.mbps != null && net.live.mbps > 0.05 ? net.live : null;
+  // Presenting with nobody watching yet: show the configured target until real numbers arrive.
+  if (!live && sharing && state.presenterId === state.peerId) { const t = profileFor(null); live = { mbps: t.mbps, fps: t.fps }; }
+  if (live) {
+    const m = live.mbps >= 10 ? Math.round(live.mbps) : Math.round(live.mbps * 10) / 10;
+    $('codecStatusText').textContent = `${state.streamMode === 'file' ? 'File' : 'Screen'} · ${m} Mbps${live.fps ? ` ${live.fps}fps` : ''} · ${state.pcmActive ? '48 kHz PCM' : 'Opus stereo'}`;
+  }
   pill.classList.toggle('tunnel', online);
   pill.classList.toggle('bad', remoteMode && !online);
 
@@ -369,14 +411,14 @@ function renderHealth() {
   const rate = $('healthRateText');
   if (rate) {
     rate.textContent = `${fmtMbps(pr.mbps)} Mbps · ${pr.fps} fps`;
-    rate.classList.toggle('hidden', !state.isHost);
-    pill.querySelector('.hp-host')?.classList.toggle('hidden', !state.isHost);
+    rate.classList.toggle('hidden', !state.isHost || Boolean(live));
+    pill.querySelector('.hp-host')?.classList.toggle('hidden', !state.isHost || Boolean(live));
   }
   $('healthModeTag').textContent = remoteMode ? 'Remote' : 'LAN';
   const hint = {
-    auto: 'LAN: 12 Mbps / 60 fps + lossless PCM. Remote guests: 4-6 Mbps / 60 fps + 256 kbps Opus, scaled by how many remote peers share your upload.',
+    auto: 'LAN: 12 Mbps / 60 fps + lossless PCM. Remote guests: up to 5 Mbps / 60 fps + 256 kbps Opus, scaled down as more remote peers share your upload.',
     lossless: 'Always 48 kHz 16-bit PCM and your LAN bitrate, even for remote guests. Needs a fast upload.',
-    saver: '2 Mbps / 30 fps with 128 kbps Opus. Best for weak mobile data.'
+    saver: '2.5 Mbps / 30 fps with 128 kbps Opus. Best for weak mobile data.'
   }[state.qualityMode];
   if ($('qualityModeHint')) $('qualityModeHint').textContent = hint;
   document.querySelectorAll('#qualityModeSeg [data-qmode]').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.qmode === state.qualityMode)));
@@ -488,6 +530,7 @@ async function fetchServerInfo(roomCode, chosenIp = '') {
     const info = await res.json();
     state.lanUrl = info.lanUrl;
     state.lanHttpUrl = info.lanHttpUrl || '';
+    state.httpsOk = info.httpsAvailable !== false;
     $('qrImg').src = info.qrDataUrl;
     $('lanUrlText').textContent = info.lanUrl;
     $('httpFallbackText').textContent = info.lanHttpUrl ? `Phone alt: ${info.lanHttpUrl}` : '';
@@ -1098,7 +1141,7 @@ async function createBroadcastPeer(viewerId) {
     maxBitrateMbps: profile.mbps,
     maxFramerate: profile.fps,
     audioBitrateKbps: profile.audioKbps,
-    contentHint: $('contentHintSelect')?.value || 'motion'
+    contentHint: $('contentHintSelect')?.value || 'detail'
   });
 
   wsSend({ type: 'signal', targetId: viewerId, channel: 'broadcast', signal: { sdp: pc.localDescription } });
@@ -1145,6 +1188,8 @@ async function startScreenShare(audioOnly = false) {
       showToast('Sharing video only (system audio was not enabled)');
     }
 
+    // Razor-sharp text: tell the encoder this is detail content before it is added to any peer connection.
+    stream.getVideoTracks().forEach((t) => { try { t.contentHint = $('contentHintSelect')?.value || 'detail'; } catch {} });
     state.localBroadcastStream = stream;
     state.streamMode = audioOnly ? 'audio' : 'screen';
     state.presenterId = state.peerId;
@@ -3612,6 +3657,28 @@ loadIceConfig();
 pollTunnel();
 setInterval(() => { if (!document.hidden) pollTunnel(); }, 6000);
 renderHealth();
+
+// Plain-HTTP visit over the LAN: camera, mic and screen share need a secure context, so offer one click to HTTPS.
+(async function httpsBanner() {
+  // IP-literal hosts (LAN or direct) can use the server's own HTTPS port; named hosts sit behind a proxy that owns TLS.
+  if (location.protocol !== 'http:' || ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname) || !/^\d{1,3}(\.\d{1,3}){3}$/.test(location.hostname)) return;
+  try {
+    const info = await (await fetch('/api/server-info', { cache: 'no-store' })).json();
+    if (!info.httpsAvailable || !info.httpsPort) return;
+    const target = `https://${location.hostname}:${info.httpsPort}${location.pathname}${location.search}`;
+    const bar = document.createElement('div');
+    bar.id = 'httpsBanner';
+    bar.className = 'https-banner';
+    bar.innerHTML = '<span>Camera, mic and screen share need a secure connection.</span>';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-brand btn-xs';
+    btn.textContent = `Switch to HTTPS (Port ${info.httpsPort})`;
+    btn.onclick = () => { location.href = target; };
+    bar.appendChild(btn);
+    document.body.appendChild(bar);
+  } catch {}
+})();
 
 // Custom tooltips: move native titles to data-tip so the browser tooltip doesn't double up.
 function tipify(root = document) {

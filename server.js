@@ -77,41 +77,57 @@ function getLanIPs() {
   return ips;
 }
 
-function ensureCerts(lanIps) {
-  if (!fs.existsSync(CERTS_DIR)) fs.mkdirSync(CERTS_DIR, { recursive: true });
-  const ipList = lanIps.map((x) => x.address);
-  const stampPath = path.join(CERTS_DIR, 'ips.txt');
-  const currentStamp = ipList.join(',');
-  const savedStamp = fs.existsSync(stampPath) ? fs.readFileSync(stampPath, 'utf8').trim() : '';
-
-  if (fs.existsSync(KEY_PATH) && fs.existsSync(CERT_PATH) && savedStamp === currentStamp) {
-    return { key: fs.readFileSync(KEY_PATH), cert: fs.readFileSync(CERT_PATH) };
-  }
-
+// A cached cert is reused only if it is still valid for 30+ days, covers localhost, 127.0.0.1 and every current LAN IPv4,
+// and matches the key on disk. Anything else is regenerated, so a changed Wi-Fi/IP or an expired cert never
+// leaves https://<LAN-IP>:3443 failing. Generated in pure JS (no openssl needed, same result on Windows/macOS/Linux).
+function certIsUsable(ipList) {
   try {
-    const sanEntries = ['DNS:localhost', 'IP:127.0.0.1', ...ipList.map((ip) => `IP:${ip}`)].join(',');
-    execSync(
-      `openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 365 ` +
-      `-keyout "${KEY_PATH}" -out "${CERT_PATH}" ` +
-      `-subj "/CN=WaveRoom Local" -addext "subjectAltName=${sanEntries}"`,
-      { stdio: 'ignore', windowsHide: true }
-    );
-    fs.writeFileSync(stampPath, currentStamp);
-    return { key: fs.readFileSync(KEY_PATH), cert: fs.readFileSync(CERT_PATH) };
+    const cert = new crypto.X509Certificate(fs.readFileSync(CERT_PATH));
+    const key = crypto.createPrivateKey(fs.readFileSync(KEY_PATH));
+    if (!cert.checkPrivateKey(key)) return false;
+    if (new Date(cert.validTo).getTime() - Date.now() < 30 * 24 * 3600 * 1000) return false;
+    if (new Date(cert.validFrom).getTime() > Date.now()) return false;
+    const san = String(cert.subjectAltName || '');
+    return ['DNS:localhost', 'IP Address:127.0.0.1', ...ipList.map((ip) => `IP Address:${ip}`)].every((e) => san.includes(e));
   } catch {
+    return false;
+  }
+}
+
+function ensureCerts(lanIps) {
+  const ipList = lanIps.map((x) => x.address);
+  try {
+    if (!fs.existsSync(CERTS_DIR)) fs.mkdirSync(CERTS_DIR, { recursive: true });
+    if (fs.existsSync(KEY_PATH) && fs.existsSync(CERT_PATH) && certIsUsable(ipList)) {
+      return { key: fs.readFileSync(KEY_PATH), cert: fs.readFileSync(CERT_PATH) };
+    }
     const altNames = [
       { type: 2, value: 'localhost' },
       { type: 7, ip: '127.0.0.1' },
       ...ipList.map((ip) => ({ type: 7, ip }))
     ];
     const pems = selfsigned.generate(
-      [{ name: 'commonName', value: 'WaveRoom Local' }],
-      { days: 365, keySize: 2048, algorithm: 'sha256', extensions: [{ name: 'subjectAltName', altNames }] }
+      [{ name: 'commonName', value: 'WaveRoom Local' }, { name: 'organizationName', value: 'WaveRoom' }],
+      {
+        days: 365,
+        keySize: 2048,
+        algorithm: 'sha256',
+        extensions: [
+          { name: 'basicConstraints', cA: false },
+          { name: 'keyUsage', digitalSignature: true, keyEncipherment: true },
+          { name: 'extKeyUsage', serverAuth: true },
+          { name: 'subjectAltName', altNames }
+        ]
+      }
     );
     fs.writeFileSync(KEY_PATH, pems.private);
     fs.writeFileSync(CERT_PATH, pems.cert);
-    fs.writeFileSync(stampPath, currentStamp);
+    fs.writeFileSync(path.join(CERTS_DIR, 'ips.txt'), ipList.join(','));
+    console.log(`[tls] generated certificate for localhost, 127.0.0.1${ipList.length ? ', ' + ipList.join(', ') : ''}`);
     return { key: pems.private, cert: pems.cert };
+  } catch (err) {
+    console.error(`[tls] could not create a certificate (${err.message}); HTTPS is disabled, HTTP still works.`);
+    return null;
   }
 }
 
@@ -252,6 +268,7 @@ app.get('/api/server-info', async (req, res) => {
     primaryIp: validIp,
     allIps: liveIps.map((x) => ({ iface: x.iface, address: x.address })),
     httpsPort: HTTPS_PORT,
+    httpsAvailable: httpsUp,
     httpPort: HTTP_PORT,
     lanUrl: lanHttpsUrl,
     lanHttpUrl,
@@ -310,11 +327,12 @@ app.post('/api/rooms/:code/upload', express.raw({ type: '*/*', limit: '150mb' })
 
 // Serve the full app on BOTH HTTP (3000) and HTTPS (3443) so phones with strict self-signed cert blocks can still connect seamlessly!
 let httpsServer = null;
+let httpsUp = false;
 const httpServer = http.createServer(app);
 const wssHttp = new WebSocketServer({ server: httpServer, maxPayload: 4 * 1024 * 1024 });
 
 let wssHttps = null;
-if (!CLOUD_MODE) {
+if (!CLOUD_MODE && tlsOptions) {
   httpsServer = https.createServer(tlsOptions, app);
   wssHttps = new WebSocketServer({ server: httpsServer, maxPayload: 4 * 1024 * 1024 });
 }
@@ -1368,12 +1386,15 @@ httpServer.listen(HTTP_PORT, '0.0.0.0', async () => {
 if (httpsServer) {
   httpsServer.on('error', (err) => {
     if (err.code === 'EADDRINUSE') {
-      console.error(`Port ${HTTPS_PORT} is already in use. Close the other WaveRoom (or run Stop-WaveRoom.bat) and try again.`);
-      process.exit(1);
+      console.error(`[tls] HTTPS port ${HTTPS_PORT} is already in use (another WaveRoom? run Stop-WaveRoom.bat). HTTP on ${HTTP_PORT} keeps working, but LAN guests need HTTPS for camera, mic and screen share.`);
+    } else {
+      console.error(`[tls] HTTPS server error: ${err.message}`);
     }
+    httpsUp = false;
   });
 
   httpsServer.listen(HTTPS_PORT, '0.0.0.0', async () => {
+    httpsUp = true;
     const primaryIp = initialIps[0]?.address || '127.0.0.1';
     const lanHttpsUrl = `https://${primaryIp}:${HTTPS_PORT}`;
     const lanHttpUrl = `http://${primaryIp}:${HTTP_PORT}`;
