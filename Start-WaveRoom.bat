@@ -41,10 +41,12 @@ if not exist "%EDGE%" set "EDGE=%ProgramFiles%\Microsoft\Edge\Application\msedge
 set "CHROME=%ProgramFiles%\Google\Chrome\Application\chrome.exe"
 if not exist "%CHROME%" set "CHROME=%LocalAppData%\Google\Chrome\Application\chrome.exe"
 
+:: http://localhost is a secure context (camera, mic and screen share work) and needs no certificate,
+:: so no --ignore-certificate-errors flag and no "unsupported command-line flag" banner.
 if exist "%EDGE%" (
-  start "" "%EDGE%" --app=https://localhost:3443 --ignore-certificate-errors
+  start "" "%EDGE%" --app=http://localhost:3000
 ) else if exist "%CHROME%" (
-  start "" "%CHROME%" --app=https://localhost:3443 --ignore-certificate-errors
+  start "" "%CHROME%" --app=http://localhost:3000
 ) else (
-  start "" "https://localhost:3443"
+  start "" "http://localhost:3000"
 )

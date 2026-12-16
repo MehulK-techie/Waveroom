@@ -6,13 +6,16 @@ use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder,
 const MAIN: &str = "main";
 
 fn create_main_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
-    let window = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::App("index.html".into()))
+    let builder = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::App("index.html".into()))
         .title("WaveRoom")
         .inner_size(1280.0, 800.0)
         .min_inner_size(900.0, 600.0)
         .center()
         .theme(Some(tauri::Theme::Dark))
-        .background_color(tauri::window::Color(9, 10, 13, 255))
+        .background_color(tauri::window::Color(7, 8, 11, 255))
+        // The UI draws its own dark titlebar (drag region + window controls), so the OS frame goes away.
+        .decorations(false)
+        .shadow(true)
         // Let the page handle drag & drop (uploading tracks to Music Jam).
         .disable_drag_drop_handler()
         // Calls need the camera, microphone and screen capture. Everything else (location,
@@ -22,8 +25,16 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
             | PermissionKind::Microphone
             | PermissionKind::DisplayCapture => PermissionResponse::Allow,
             _ => PermissionResponse::Default,
-        })
-        .build()?;
+        });
+
+    // macOS keeps its native traffic-light buttons, floated over our titlebar.
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .decorations(true)
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true);
+
+    let window = builder.build()?;
 
     // WebKitGTK ships with media capture switched off, and it denies the device-list request that
     // gives the mic/camera pickers their names.

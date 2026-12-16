@@ -1,12 +1,10 @@
-export function getRtcConfig(isLan = true) {
+const FALLBACK_STUN = [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun1.l.google.com:19302' }];
+
+// `iceServers` comes from GET /api/ice-servers (STUN + optional TURN, credentials stay on the server).
+export function getRtcConfig(isLan = true, iceServers = []) {
   return {
     // On LAN/Hotspot, empty iceServers connects in <30ms without stalling on STUN timeouts when offline
-    iceServers: isLan
-      ? []
-      : [
-          { urls: 'stun:stun.l.google.com:19302' },
-          { urls: 'stun:stun1.l.google.com:19302' }
-        ],
+    iceServers: isLan ? [] : (iceServers && iceServers.length ? iceServers : FALLBACK_STUN),
     bundlePolicy: 'max-bundle',
     rtcpMuxPolicy: 'require'
   };
@@ -25,11 +23,13 @@ export function enhanceAudioSDP(sdp, bitrateBps = 510000) {
   const targetParams = `stereo=1;sprop-stereo=1;maxaveragebitrate=${bitrateBps};cbr=1;useinbandfec=1;minptime=10`;
   let updated = false;
 
+  const managed = /^(stereo|sprop-stereo|maxaveragebitrate|cbr|useinbandfec|minptime)$/i;
   const out = lines.map((line) => {
     if (line.startsWith(`a=fmtp:${opusPayload} `)) {
       updated = true;
-      const cleaned = line.replace(/;?\s*(stereo|sprop-stereo|maxaveragebitrate|cbr|useinbandfec|minptime)=\d+/gi, '');
-      return `${cleaned};${targetParams}`;
+      // Keep whatever else the browser offered, replace only the parameters we manage.
+      const kept = line.slice(`a=fmtp:${opusPayload} `.length).split(';').map((p) => p.trim()).filter((p) => p && !managed.test(p.split('=')[0]));
+      return `a=fmtp:${opusPayload} ${[...kept, targetParams].join(';')}`;
     }
     return line;
   });
@@ -41,14 +41,24 @@ export function enhanceAudioSDP(sdp, bitrateBps = 510000) {
   return out.join('\r\n');
 }
 
-export async function tuneVideoSender(pc, { maxBitrateMbps = 12, contentHint = 'motion' } = {}) {
+export async function tuneVideoSender(pc, { maxBitrateMbps = 12, contentHint = 'motion', maxFramerate = 0, audioBitrateKbps = 0 } = {}) {
   for (const sender of pc.getSenders()) {
+    if (sender.track && sender.track.kind === 'audio' && audioBitrateKbps) {
+      try {
+        const ap = sender.getParameters();
+        if (!ap.encodings || !ap.encodings.length) ap.encodings = [{}];
+        ap.encodings[0].maxBitrate = Math.round(audioBitrateKbps * 1000);
+        await sender.setParameters(ap);
+      } catch {}
+      continue;
+    }
     if (!sender.track || sender.track.kind !== 'video') continue;
     try {
       if ('contentHint' in sender.track) sender.track.contentHint = contentHint;
       const params = sender.getParameters();
       if (!params.encodings || !params.encodings.length) params.encodings = [{}];
       params.encodings[0].maxBitrate = Math.round(maxBitrateMbps * 1000 * 1000);
+      if (maxFramerate) params.encodings[0].maxFramerate = maxFramerate;
       params.degradationPreference = contentHint === 'motion' ? 'maintain-framerate' : 'maintain-resolution';
       await sender.setParameters(params);
     } catch {}

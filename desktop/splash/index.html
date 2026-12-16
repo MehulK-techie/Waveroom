@@ -5,9 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WaveRoom</title>
   <style>
-    html, body { height: 100%; margin: 0; background: #090a0d; color: #f4f4f5; font: 14px/1.5 "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", sans-serif; }
+    html, body { height: 100%; margin: 0; background: #07080b; color: #f4f4f5; font: 14px/1.5 "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", sans-serif; }
     body { display: grid; place-items: center; }
     .box { text-align: center; max-width: 420px; padding: 24px; }
+    body { animation: fade .35s ease-out both; }
+    @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+    @media (prefers-reduced-motion: reduce) { body { animation: none; } .bars path { animation: none; } }
+    .close { display: none; margin-top: 16px; height: 34px; padding: 0 16px; border-radius: 9px; border: 1px solid rgba(255,255,255,.14); background: #14171d; color: #f4f4f5; font: inherit; cursor: pointer; }
+    .close:hover { background: #1b1f28; }
     .mark { width: 56px; height: 56px; margin: 0 auto 16px; border-radius: 14px; background: #171a21; border: 1px solid rgba(255,255,255,.17); display: grid; place-items: center; }
     .mark svg { width: 28px; height: 28px; }
     .bars path { animation: wave 1.2s ease-in-out infinite; transform-origin: center; }
@@ -18,14 +23,15 @@
     .err code { font-family: Consolas, ui-monospace, monospace; font-size: 11.5px; color: #f4f4f5; }
   </style>
 </head>
-<body>
-  <div class="box">
+<body data-tauri-drag-region>
+  <div class="box" data-tauri-drag-region>
     <div class="mark">
       <svg viewBox="0 0 24 24" fill="none" stroke="#f4f4f5" stroke-width="2.1" stroke-linecap="round" class="bars"><path d="M4 12v-2m4 5V9m4 8V7m4 7v-4m4 3v-2"/></svg>
     </div>
     <h1>Starting WaveRoom</h1>
     <p id="status">Launching the local room server…</p>
     <div id="err" class="err"></div>
+    <button id="closeBtn" class="close" type="button">Close WaveRoom</button>
   </div>
   <script>
     // The desktop shell calls this if the embedded server doesn't come up.
@@ -33,6 +39,9 @@
       document.getElementById('status').textContent = 'WaveRoom could not start its local server.';
       var el = document.getElementById('err');
       el.style.display = 'block';
+      var closeBtn = document.getElementById('closeBtn');
+      closeBtn.style.display = 'inline-block';
+      closeBtn.onclick = function () { try { window.__TAURI__.window.getCurrentWindow().close(); } catch (e) {} };
       el.textContent = message;
       if (logPath) {
         var p = document.createElement('div');
