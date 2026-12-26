@@ -22,15 +22,27 @@ async function check() {
   if (!page) throw new Error('No window appeared within 30 seconds');
   const ws = new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
-  const answer = new Promise((resolve) => { ws.onmessage = (e) => resolve(JSON.parse(e.data)); });
+  let id = 0;
+  const evaluate = async (expression) => {
+    const call = ++id;
+    const answer = new Promise((resolve) => { ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.id === call) resolve(m); }; });
+    ws.send(JSON.stringify({ id: call, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } }));
+    return (await answer).result;
+  };
+  // The window reports its new address a moment before the page and its bridge are there, so wait for both.
+  let ready = false;
+  for (let i = 0; i < 80 && !ready; i++) {
+    ready = (await evaluate(`Boolean(window.waveDesktop) && document.readyState === 'complete' && location.protocol === 'http:'`))?.result?.value === true;
+    if (!ready) await wait(250);
+  }
+  if (!ready) throw new Error('The page or its desktop bridge did not load within 20 seconds');
   const expression = `(async () => {
-    while (document.readyState !== 'complete') await new Promise((r) => setTimeout(r, 50));
     const info = await window.waveDesktop.invoke('app:info');
     return JSON.stringify({ version: info.version, packaged: info.packaged, node: typeof require, lounge: Boolean(document.querySelector('#movieNightBtn')), rooms: (await fetch('/api/rooms')).status });
   })()`;
-  ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } }));
-  const { result } = await answer;
+  const result = await evaluate(expression);
   ws.close();
+  if (result.exceptionDetails) throw new Error(`The page threw: ${result.exceptionDetails.exception?.description || result.exceptionDetails.text}`);
   const got = JSON.parse(result.result.value);
   console.log('[smoke]', got);
   if (!got.packaged || !got.lounge || got.rooms !== 200 || got.node !== 'undefined') throw new Error('The packaged app is not healthy');
