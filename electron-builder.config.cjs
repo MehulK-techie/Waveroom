@@ -46,6 +46,8 @@ module.exports = {
     artifactName: '${productName}-${version}-linux-${arch}.${ext}',
     desktop: { entry: { StartupWMClass: 'waveroom', Keywords: 'movie;music;call;screen share;' } }
   },
+  // Electron apps share identical files, so build-id links would clash with other Electron packages on Fedora.
+  rpm: { fpm: ['--rpm-rpmbuild-define=_build_id_links none'] },
   toolsets: { appimage: '1.0.3' }, // static runtime: works without libfuse2, which Fedora no longer installs
 
   win: {
