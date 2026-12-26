@@ -11,3 +11,5 @@ certs
 src-tauri
 build
 desktop
+dist-desktop
+electron
