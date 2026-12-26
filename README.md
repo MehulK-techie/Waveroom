@@ -14,7 +14,7 @@
 
 WaveRoom is a self-hosted room for watch parties, lossless music streaming, screen sharing and video calls. The host runs it on a laptop (or a server), and guests join from any phone or laptop browser by scanning a QR code or opening a link. Nothing to install for guests, no accounts, no time limits.
 
-The host can install the **WaveRoom desktop app** (Windows, macOS, Linux). Double-click it and the room server starts inside the app: no terminal, no Node.js install, no `.bat` files.
+The host can install the **WaveRoom desktop app** (Windows, macOS, Linux). The new standalone app, with instant clips, recordings on disk and auto-updates, is described in **[STANDALONE.md](STANDALONE.md)**. Double-click it and the room server starts inside the app: no terminal, no Node.js install, no `.bat` files.
 
 ---
 
@@ -89,7 +89,7 @@ cp .env.example .env      # Windows PowerShell: Copy-Item .env.example .env
 npm start
 ```
 
-> **Note:** WaveRoom reads settings from real environment variables. The `.env` file is a reference copy of the defaults; it is not loaded automatically. To change a port, set the variable when you start it, for example `PORT=8443 npm start`. See [Configuration](#configuration).
+> **Note:** To change a setting, copy `.env.example` to `.env` next to `server.js`, or set the variable when you start it, for example `PORT=8443 npm start`. Real environment variables win over the file. See [Configuration](#configuration).
 
 When it starts, the terminal prints three addresses and a QR code:
 
@@ -117,6 +117,8 @@ Stop it with `docker compose down`.
 ---
 
 ## Desktop app
+
+> **There are two desktop builds.** The standalone Electron app (`v*` releases) is the one to use: see [STANDALONE.md](STANDALONE.md). The rest of this section describes the older Tauri build (`tauri-v*` releases).
 
 Download the installer for your system from **[GitHub Releases](https://github.com/MehulK-techie/Waveroom/releases/latest)**:
 
@@ -343,7 +345,8 @@ Waveroom/
 │   ├── pcm-player-worklet.js   # Plays PCM on guests with a jitter buffer and lip-sync
 │   ├── styles.css
 │   ├── manifest.json, sw.js, icon.svg   # Installable web app
-├── src-tauri/              # Desktop app (Tauri v2, Rust): window, embedded server, updater
+├── electron/               # Standalone desktop app (Electron, TypeScript), see STANDALONE.md
+├── src-tauri/              # Older desktop app (Tauri v2, Rust): window, embedded server, updater
 │   ├── src/server.rs       #   Starts the bundled server on free ports, waits for /health, stops it on exit
 │   ├── src/lib.rs          #   Window, camera/mic permissions, plugins
 │   ├── tauri.conf.json, capabilities/, Info.plist, Entitlements.plist, icons/
@@ -375,12 +378,14 @@ Rooms, chat, polls and notes live in memory only, so restarting the server (or q
 
 ## Releases and auto-updates
 
-Pushing a version tag builds every installer and publishes a GitHub Release:
+For the standalone app, push a tag like `v1.0.0`: see [Cut a release](STANDALONE.md#cut-a-release). This section is about the older Tauri build.
+
+Pushing a `tauri-v*` tag builds every Tauri installer and publishes a GitHub Release:
 
 ```bash
 # bump "version" in package.json (the desktop app reads it from there), commit, then:
-git tag v6.1.0
-git push origin v6.1.0
+git tag tauri-v6.1.0
+git push origin tauri-v6.1.0
 ```
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) runs the tests, builds Windows (`.exe` NSIS + `.msi`), macOS (`.dmg` + `.app`, Apple Silicon and Intel) and Linux (`.rpm` + `.AppImage`) on GitHub's runners, attaches them to the release, and writes `latest.json`, which the app's updater reads from `https://github.com/MehulK-techie/Waveroom/releases/latest/download/latest.json`.

@@ -1,4 +1,4 @@
-# Builds the WaveRoom desktop app when a version tag (v6.1.0) is pushed and attaches the
+# Builds the older Tauri desktop app when a tauri-v* tag is pushed (v* tags build the Electron app, see release-desktop.yml) and attaches the
 # installers to a GitHub Release:
 #   Windows  -> .exe (NSIS) + .msi
 #   macOS    -> .dmg + .app (Apple Silicon aarch64 and Intel x86_64)
@@ -16,11 +16,11 @@
 # macOS signing is optional: APPLE_CERTIFICATE (base64 .p12), APPLE_CERTIFICATE_PASSWORD,
 # APPLE_SIGNING_IDENTITY and, for notarization, APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID.
 # Without them the app is ad-hoc signed (see README for the first launch on macOS).
-name: Release
+name: Release (Tauri)
 
 on:
   push:
-    tags: ['v*']
+    tags: ['tauri-v*']
   workflow_dispatch:
 
 permissions:
@@ -212,7 +212,7 @@ jobs:
 
             // The version the binaries were built with (tauri.conf.json reads it from package.json).
             const version = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
-            const tagVersion = release.tag_name.replace(/^v/, '');
+            const tagVersion = release.tag_name.replace(/^(tauri-)?v/, '');
             if (tagVersion !== version) core.warning(`Tag ${release.tag_name} doesn't match package.json version ${version}; latest.json uses ${version}.`);
 
             const arch = (name) => (/(aarch64|arm64)/i.test(name) ? 'aarch64' : 'x86_64');
@@ -280,4 +280,5 @@ jobs:
               repo: context.repo.repo,
               release_id: Number(process.env.RELEASE_ID),
               draft: false,
+              make_latest: 'false', // the Electron app's updater follows the "latest" release
             });

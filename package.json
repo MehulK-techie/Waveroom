@@ -1,14 +1,23 @@
 {
   "name": "waveroom",
   "version": "6.1.0",
-  "description": "Multipurpose local & remote watch party, lossless audio streamer, video call room, collaborative queue, and headset media controller. Ships as a Tauri v2 desktop app.",
+  "description": "Multipurpose local & remote watch party, lossless audio streamer, video call room, collaborative queue, and headset media controller. Ships as a desktop app for Windows, macOS and Linux.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "test": "node test/resilience.js && node test/host-controls.js && node test/tls.js",
+    "test": "npm run test:unit && node test/resilience.js && node test/host-controls.js && node test/standalone.js && node test/tls.js",
+    "test:unit": "node --test \"test/unit/*.test.mjs\"",
+    "test:electron": "node scripts/test-electron.mjs",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
     "build": "node scripts/build-server.mjs",
     "test:bundle": "node scripts/build-server.mjs && node -e \"process.env.WAVEROOM_SERVER=require('path').resolve('build/server/server.cjs');require('./test/host-controls.js')\"",
+    "build:electron": "npm run build && node scripts/build-electron.mjs",
+    "app:dev": "npm run build:electron && electron build/electron",
+    "app:dir": "npm run build:electron && electron-builder --config electron-builder.config.cjs --dir",
+    "app:dist": "npm run build:electron && electron-builder --config electron-builder.config.cjs --publish never",
+    "vendor:media": "node scripts/vendor-media.mjs",
     "fetch:node": "node scripts/fetch-node.mjs",
     "tauri": "tauri",
     "desktop:dev": "node scripts/fetch-node.mjs --optional && tauri dev",
@@ -18,12 +27,12 @@
     "firewall:win": "powershell -ExecutionPolicy Bypass -File scripts/setup-firewall.ps1"
   },
   "dependencies": {
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "express": "4.21.2",
     "qrcode": "1.5.4",
     "selfsigned": "2.4.1",
-    "ws": "8.18.0",
-    "@tauri-apps/plugin-process": "^2.4.0",
-    "@tauri-apps/plugin-updater": "^2.14.1"
+    "ws": "8.18.0"
   },
   "engines": {
     "node": ">=18.0.0"
@@ -31,7 +40,20 @@
   "author": "Mehul Kumar",
   "license": "MIT",
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@fontsource-variable/geist": "^6.0.0",
     "@tauri-apps/cli": "^2.13.1",
-    "esbuild": "^0.28.2"
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.20.8",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "electron-log": "^5.4.4",
+    "electron-updater": "^6.8.11",
+    "esbuild": "^0.28.2",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.1",
+    "mediabunny": "^1.66.8",
+    "typescript": "5.9",
+    "typescript-eslint": "^8.77.0"
   }
 }
