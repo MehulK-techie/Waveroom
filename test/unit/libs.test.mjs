@@ -5,6 +5,7 @@ import { ClipBuffer } from '../../public/lib/clip-buffer.js';
 import { classifyEncoder, parsePeerStats } from '../../public/lib/encoder-stats.js';
 import { keycaps, shortcutLabel, matchesShortcut, shortcutFromEvent, platformFrom } from '../../public/lib/keycaps.js';
 import { meshShare, orderCodecs, displayConstraints } from '../../public/lib/profiles.js';
+import { withStartBitrate } from '../../public/transport.js';
 import { parseInvite, deepLink } from '../../public/lib/invite.js';
 
 // ---------- clock sync ----------
@@ -203,4 +204,14 @@ test('hostile or broken invites are refused', () => {
   assert.equal(parseInvite('waveroom://join/%E0%A4%A'), null);
   assert.equal(parseInvite('hello there'), null);
   assert.equal(parseInvite(''), null);
+});
+
+// ---------- broadcast start bitrate ----------
+test('start bitrate goes on every video codec and leaves audio and retransmission alone', () => {
+  const sdp = ['a=rtpmap:111 opus/48000/2', 'a=fmtp:111 minptime=10', 'a=rtpmap:96 VP8/90000', 'a=rtpmap:102 H264/90000', 'a=fmtp:102 packetization-mode=1', 'a=rtpmap:97 rtx/90000', 'a=fmtp:97 apt=96', ''].join('\r\n');
+  const out = withStartBitrate(sdp, 3000).split('\r\n');
+  assert.ok(out.includes('a=fmtp:111 minptime=10'));
+  assert.ok(out.includes('a=fmtp:97 apt=96'));
+  assert.ok(out.includes('a=fmtp:102 packetization-mode=1;x-google-start-bitrate=3000'));
+  assert.equal(out[out.indexOf('a=rtpmap:96 VP8/90000') + 1], 'a=fmtp:96 x-google-start-bitrate=3000');
 });

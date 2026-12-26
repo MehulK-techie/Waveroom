@@ -1780,9 +1780,7 @@ function renderRoomState(msg) {
   }
 
   const iAmPresenter = state.presenterId === state.peerId;
-  if (iAmPresenter && msg.streamMode !== 'idle') {
-    $('stopStreamBtn').classList.remove('hidden');
-  }
+  if (iAmPresenter) $('stopStreamBtn').classList.toggle('hidden', msg.streamMode === 'idle');
 
   if (!isMod()) {
     $('shareScreenBtn').classList.toggle('hidden', !state.allowGuestShare);
