@@ -32,7 +32,10 @@ jobs:
           workspaces: src-tauri -> target
 
       - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
       - run: npm test
+      - run: npm run test:electron
       - run: npm run build
       - name: Bundled server passes the host-controls suite
         run: npm run test:bundle
