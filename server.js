@@ -41,7 +41,7 @@ const DATA_DIR = process.env.WAVEROOM_DATA_DIR || __dirname;
 const CERTS_DIR = path.join(DATA_DIR, 'certs');
 // Optional public relay / tunnel URL (e.g. a Cloudflare Tunnel) shown in the Share Room pill.
 const tunnel = require('./tunnel');
-const { getIceConfig } = require('./ice');
+const { getIceConfig, issueRoomToken, verifyRoomToken } = require('./ice');
 const APP_VERSION = (() => {
   try { return require('./package.json').version; } catch { return process.env.WAVEROOM_VERSION || 'dev'; }
 })();
@@ -177,6 +177,19 @@ app.use((_req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
   next();
 });
+// The desktop app serves its own UI from a loopback address and talks to a friend's server from there. Only loopback
+// pages get cross-origin access, so an ordinary website can't use a visitor's browser to read rooms or upload files.
+app.use((req, res, next) => {
+  const origin = String(req.headers.origin || '');
+  if (/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-File-Name, X-Sender-Name, Range');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    if (req.method === 'OPTIONS') return res.sendStatus(204);
+  }
+  next();
+});
 app.get('/health', (_req, res) => {
   res.json({ ok: true, app: 'waveroom', version: APP_VERSION, rooms: rooms.size, cloudMode: CLOUD_MODE });
 });
@@ -216,18 +229,29 @@ app.get('/api/rooms', (_req, res) => {
       hostName: host ? host.name : 'Host',
       count: room.peers.size,
       streamMode: room.streamMode,
+      mode: room.mode,
+      locked: room.locked || room.waitingRoom,
+      // Initials only: this list is readable before joining.
+      avatars: [...room.peers.values()].slice(0, 5).map((p) => (p.name || '?').slice(0, 1).toUpperCase()),
       nowPlaying: room.nowPlaying?.title || 'Standby'
     });
   }
   res.json({ rooms: list });
 });
 
-app.get('/api/ice-servers', async (_req, res) => {
-  try {
-    res.json(await getIceConfig());
-  } catch (err) {
-    res.json({ iceServers: [{ urls: ['stun:stun.l.google.com:19302'] }], relay: false, provider: 'none', ttl: 0 });
+// Without a token: STUN only. With `Authorization: Bearer <room token>`: STUN plus short-lived TURN credentials.
+// The token must be valid and its owner must still be in the room.
+app.get('/api/ice-servers', async (req, res) => {
+  const bearer = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || ''));
+  let authorized = false;
+  if (bearer) {
+    const t = verifyRoomToken(bearer[1]);
+    if (!t.ok) return res.status(401).json({ error: `Room token is not valid (${t.error}). Rejoin the room.` });
+    const room = rooms.get(t.room);
+    if (!room || !room.peers.has(t.peerId)) return res.status(403).json({ error: 'You are not in that room.' });
+    authorized = true;
   }
+  res.json(await getIceConfig({ authorized }));
 });
 
 app.get('/api/tunnel', (_req, res) => res.json(tunnel.info()));
@@ -350,6 +374,7 @@ function sendJSON(ws, obj) {
   }
 }
 
+const ROOM_MODES = ['call', 'movie', 'music'];
 const CHAT_LIMIT = 300;
 const CHAT_REACTIONS = ['+1', 'bug', 'ship', 'fire'];
 const newId = () => crypto.randomBytes(5).toString('hex');
@@ -378,7 +403,7 @@ function isRemoteRequest(req) {
 function makePeer(id, name, ws, isHost = false) {
   return {
     id, name, ws, isHost, remote: Boolean(ws && ws._remote), isCoHost: false, isDj: isHost,
-    camOn: false, micOn: false, handRaised: false, handRaisedAt: 0,
+    camOn: false, micOn: false, handRaised: false, handRaisedAt: 0, recording: false, clipReady: false,
     pingMs: 0, pocketMode: false, lipSyncMs: 0
   };
 }
@@ -426,6 +451,7 @@ function broadcastRoomState(room) {
       handRaised: peer.handRaised,
       handRaisedAt: peer.handRaisedAt,
       recording: Boolean(peer.recording),
+      clipReady: Boolean(peer.clipReady),
       pingMs: peer.pingMs,
       pocketMode: peer.pocketMode,
       lipSyncMs: peer.lipSyncMs
@@ -445,6 +471,10 @@ function broadcastRoomState(room) {
     waitingRoom: room.waitingRoom,
     allowUnmute: room.allowUnmute,
     allowChat: room.allowChat,
+    allowRecording: room.allowRecording,
+    allowClipping: room.allowClipping,
+    mode: room.mode,
+    serverTime: Date.now(),
     spotlightId: room.spotlightId,
     streamMode: room.streamMode,
     pcmActive: room.pcmActive,
@@ -488,7 +518,7 @@ function startQueueItem(room, itemId) {
   if (item.kind === 'youtube') {
     room.streamMode = 'youtube';
     room.pcmActive = false;
-  } else if (item.kind === 'upload-audio' || item.kind === 'upload-video') {
+  } else if (item.kind === 'upload-audio' || item.kind === 'upload-video' || item.kind === 'local-file') {
     room.streamMode = 'cloud-media';
     room.pcmActive = false;
   } else if (item.kind === 'request') {
@@ -550,7 +580,7 @@ function attachSocketHandlers(wssInstance) {
       activeRoom = room;
       const code = room.code;
 
-      sendJSON(ws, { type: 'room-joined', roomCode: code, peerId, hostId: room.hostId });
+      sendJSON(ws, { type: 'room-joined', roomCode: code, peerId, hostId: room.hostId, token: issueRoomToken(code, peerId) });
       sendRoomExtras(ws, room);
       broadcastRoomState(room);
 
@@ -618,7 +648,10 @@ function attachSocketHandlers(wssInstance) {
             if (existing.hostGraceTimer) { clearTimeout(existing.hostGraceTimer); existing.hostGraceTimer = null; }
             const old = existing.peers.get(existing.hostId);
             if (old && old.ws !== ws) { try { old.ws.terminate(); } catch {} }
-            existing.peers.delete(existing.hostId);
+            // Tell everyone the host's old connection id is gone, then announce the new one, so media reconnects.
+            const goneId = existing.hostId;
+            existing.peers.delete(goneId);
+            broadcastToRoom(existing, { type: 'peer-left', peerId: goneId });
             if (existing.presenterId === existing.hostId) {
               existing.presenterId = peerId;
               if (existing.streamMode === 'screen' || existing.streamMode === 'file' || existing.streamMode === 'pcm') {
@@ -629,13 +662,14 @@ function attachSocketHandlers(wssInstance) {
             }
             existing.hostId = peerId;
             selfPeer = makePeer(peerId, (msg.name || (old && old.name) || 'Host').slice(0, 24), ws, true);
-            if (existing.spotlightId === existing.hostId) existing.spotlightId = peerId;
+            if (existing.spotlightId === goneId) existing.spotlightId = peerId;
             existing.peers.set(peerId, selfPeer);
             activeRoom = existing;
-            sendJSON(ws, { type: 'room-created', roomCode: existing.code, peerId, hostKey: existing.hostKey, resumed: true });
+            sendJSON(ws, { type: 'room-created', roomCode: existing.code, peerId, hostKey: existing.hostKey, resumed: true, token: issueRoomToken(existing.code, peerId) });
             sendRoomExtras(ws, existing);
             broadcastToRoom(existing, { type: 'toast', text: 'Host reconnected' }, peerId);
             broadcastRoomState(existing);
+            broadcastToRoom(existing, { type: 'peer-joined', peerId, name: selfPeer.name, remote: Boolean(selfPeer.remote), resumed: true }, peerId);
             break;
           }
           const code = (requested && !rooms.has(requested)) ? requested : makeRoomCode();
@@ -657,6 +691,9 @@ function attachSocketHandlers(wssInstance) {
             waitingRoom: false,
             allowUnmute: true,
             allowChat: true,
+            allowRecording: true,
+            allowClipping: true,
+            mode: ROOM_MODES.includes(msg.mode) ? msg.mode : 'call',
             spotlightId: null,
             waiting: new Map(),
             chat: [],
@@ -678,7 +715,7 @@ function attachSocketHandlers(wssInstance) {
           rooms.set(code, room);
           activeRoom = room;
 
-          sendJSON(ws, { type: 'room-created', roomCode: code, peerId, hostKey: room.hostKey });
+          sendJSON(ws, { type: 'room-created', roomCode: code, peerId, hostKey: room.hostKey, token: issueRoomToken(code, peerId) });
           broadcastRoomState(room);
           break;
         }
@@ -880,6 +917,33 @@ function attachSocketHandlers(wssInstance) {
           break;
         }
 
+        case 'queue-add-local': {
+          // Everyone plays their own copy of the same file. Only its name and size are shared, never the file.
+          if (!activeRoom || !selfPeer) return;
+          if (!isMod(selfPeer) && !activeRoom.allowGuestQueue) {
+            sendJSON(ws, { type: 'toast', text: 'The host has turned off Music Jam for participants' });
+            return;
+          }
+          const title = String(msg.name || '').trim().slice(0, 120);
+          if (!title) return;
+          const item = {
+            id: crypto.randomBytes(5).toString('hex'),
+            kind: 'local-file',
+            clientRef: String(msg.clientRef || '').slice(0, 40),
+            title,
+            artist: 'Everyone plays their own copy',
+            size: Math.max(0, Number(msg.size) || 0),
+            audioOnly: Boolean(msg.audioOnly),
+            addedBy: selfPeer.name,
+            votes: [selfPeer.name]
+          };
+          activeRoom.queue.push(item);
+          broadcastToRoom(activeRoom, { type: 'toast', text: `${selfPeer.name} queued "${item.title}"` });
+          if (activeRoom.streamMode === 'idle' && !activeRoom.activeQueueItem) startQueueItem(activeRoom, item.id);
+          else broadcastRoomState(activeRoom);
+          break;
+        }
+
         case 'queue-vote': {
           if (!activeRoom || !selfPeer) return;
           const item = activeRoom.queue.find((q) => q.id === msg.itemId);
@@ -925,7 +989,11 @@ function attachSocketHandlers(wssInstance) {
         case 'queue-sync': {
           if (!activeRoom || !selfPeer) return;
           const allowed = selfPeer.isHost || selfPeer.isDj || activeRoom.allowAllDj;
-          if (!allowed) return;
+          if (!allowed) {
+            // Not a controller: put this player back on the room's clock.
+            sendJSON(ws, { type: 'queue-sync', playback: activeRoom.queuePlayback });
+            return;
+          }
           activeRoom.queuePlayback = {
             paused: Boolean(msg.paused),
             positionSec: Number(msg.positionSec) || 0,
@@ -1159,7 +1227,9 @@ function attachSocketHandlers(wssInstance) {
             allowUnmute: ['allowUnmute', 'Participants can unmute', 'Participants can no longer unmute'],
             allowChat: ['allowChat', 'Chat enabled', 'Chat turned off for participants'],
             allowScreenShare: ['allowGuestShare', 'Participants can share screen', 'Screen sharing restricted to hosts'],
-            allowMusicJam: ['allowGuestQueue', 'Music Jam open to everyone', 'Music Jam restricted to hosts']
+            allowMusicJam: ['allowGuestQueue', 'Music Jam open to everyone', 'Music Jam restricted to hosts'],
+            allowRecording: ['allowRecording', 'Participants can record', 'Recording is off for participants'],
+            allowClipping: ['allowClipping', 'Participants can save clips', 'Clipping is off for participants']
           };
           const def = keys[msg.key];
           if (!def) return;
@@ -1168,6 +1238,14 @@ function attachSocketHandlers(wssInstance) {
           if (msg.key === 'waitingRoom' && !value) {
             // Turning the waiting room off lets everyone who is waiting in.
             for (const w of [...activeRoom.waiting.values()]) { activeRoom.waiting.delete(w.id); w.admit(); }
+          }
+          if (!value && (msg.key === 'allowRecording' || msg.key === 'allowClipping')) {
+            const flag = msg.key === 'allowRecording' ? 'recording' : 'clipReady';
+            for (const p of activeRoom.peers.values()) {
+              if (isMod(p) || !p[flag]) continue;
+              p[flag] = false;
+              sendJSON(p.ws, { type: 'force-stop-capture', what: flag, reason: `${selfPeer.name} turned off ${flag === 'recording' ? 'recording' : 'clipping'} for participants.` });
+            }
           }
           broadcastToRoom(activeRoom, { type: 'toast', text: value ? def[1] : def[2] });
           broadcastRoomState(activeRoom);
@@ -1245,12 +1323,39 @@ function attachSocketHandlers(wssInstance) {
         }
 
         case 'recording': {
-          // Local recordings stay on the recorder's device; everyone is told a recording is running.
+          // Recordings stay on the recorder's device. Everyone in the room is told while one is running.
           if (!activeRoom || !selfPeer) return;
           const active = Boolean(msg.active);
+          if (active && !activeRoom.allowRecording && !isMod(selfPeer)) {
+            sendJSON(ws, { type: 'force-stop-capture', what: 'recording', reason: 'The host has turned off recording for participants.' });
+            return;
+          }
           if (active === Boolean(selfPeer.recording)) return;
           selfPeer.recording = active;
           broadcastToRoom(activeRoom, { type: 'toast', text: `${selfPeer.name} ${active ? 'started' : 'stopped'} recording` }, peerId);
+          broadcastRoomState(activeRoom);
+          break;
+        }
+
+        case 'clip-ready': {
+          // Someone keeps a rolling replay buffer, which is a kind of recording, so it is announced the same way.
+          if (!activeRoom || !selfPeer) return;
+          const active = Boolean(msg.active);
+          if (active && !activeRoom.allowClipping && !isMod(selfPeer)) {
+            sendJSON(ws, { type: 'force-stop-capture', what: 'clipReady', reason: 'The host has turned off clipping for participants.' });
+            return;
+          }
+          if (active === Boolean(selfPeer.clipReady)) return;
+          selfPeer.clipReady = active;
+          if (active) broadcastToRoom(activeRoom, { type: 'toast', text: `${selfPeer.name} turned on instant clips` }, peerId);
+          broadcastRoomState(activeRoom);
+          break;
+        }
+
+        case 'set-mode': {
+          if (!activeRoom || !isMod(selfPeer) || !ROOM_MODES.includes(msg.mode) || msg.mode === activeRoom.mode) return;
+          activeRoom.mode = msg.mode;
+          broadcastToRoom(activeRoom, { type: 'toast', text: { call: 'Call mode', movie: 'Movie Night', music: 'Music Jam' }[msg.mode] });
           broadcastRoomState(activeRoom);
           break;
         }
@@ -1290,7 +1395,7 @@ function attachSocketHandlers(wssInstance) {
           if (selfPeer && typeof msg.lastRtt === 'number') {
             selfPeer.pingMs = Math.round(msg.lastRtt);
           }
-          sendJSON(ws, { type: 'pong', t: msg.t });
+          sendJSON(ws, { type: 'pong', t: msg.t, serverTime: Date.now() });
           break;
         }
       }
