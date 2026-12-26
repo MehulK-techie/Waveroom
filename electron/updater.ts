@@ -1,4 +1,4 @@
-import electronUpdater, { type UpdateInfo } from 'electron-updater';
+import { autoUpdater, type UpdateInfo } from 'electron-updater';
 import type { Logger } from 'electron-log';
 import type { UpdateState } from './bridge';
 
@@ -14,12 +14,11 @@ export function plainNotes(notes: UpdateInfo['releaseNotes']): string {
 /** Checks quietly, downloads only when asked, and never restarts during a call or a recording. */
 export class Updater {
   state: UpdateState;
-  private readonly auto = electronUpdater.autoUpdater; // CJS package: named import of the getter breaks under ESM interop
 
   constructor(private readonly version: string, support: { ok: boolean; reason: string }, private readonly busy: () => string, private readonly changed: (s: UpdateState) => void, log: Logger) {
     this.state = support.ok ? { status: 'idle', version } : { status: 'unsupported', version, reason: support.reason };
     if (!support.ok) return;
-    const au = this.auto;
+    const au = autoUpdater; // the package builds its platform updater on first access, which throws outside an installed app
     au.logger = log;
     au.autoDownload = false;
     au.autoInstallOnAppQuit = true; // a downloaded update is applied when the user quits by themselves
@@ -37,14 +36,14 @@ export class Updater {
   async check(): Promise<UpdateState> {
     if (['unsupported', 'checking', 'downloading', 'ready'].includes(this.state.status)) return this.state;
     this.set({ status: 'checking', version: this.version });
-    await this.auto.checkForUpdates().catch(() => { /* reported through the error event */ });
+    await autoUpdater.checkForUpdates().catch(() => { /* reported through the error event */ });
     return this.state;
   }
   async download(): Promise<UpdateState> {
     const s = this.state;
     if (s.status !== 'available') return s;
     this.set({ status: 'downloading', version: s.version, next: s.next, notes: s.notes, percent: 0 });
-    await this.auto.downloadUpdate().catch(() => {});
+    await autoUpdater.downloadUpdate().catch(() => {});
     return this.state;
   }
   install(beforeQuit: () => void): { ok: boolean; reason: string } {
@@ -52,7 +51,7 @@ export class Updater {
     const reason = this.busy();
     if (reason) return { ok: false, reason };
     beforeQuit();
-    setImmediate(() => this.auto.quitAndInstall(false, true));
+    setImmediate(() => autoUpdater.quitAndInstall(false, true));
     return { ok: true, reason: '' };
   }
 }

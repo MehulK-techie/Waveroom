@@ -30,7 +30,14 @@ log.errorHandler.startCatching({ showDialog: false });
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  start();
+  try {
+    start();
+  } catch (err) {
+    // Without this the process would stay alive with no window and no message.
+    log.error('[startup]', err);
+    dialog.showErrorBox('WaveRoom could not start', `${(err as Error).message}\n\nLog file: ${log.transports.file.getFile().path}`);
+    app.exit(1);
+  }
 }
 
 function start() {

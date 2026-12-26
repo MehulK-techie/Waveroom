@@ -15,6 +15,7 @@ export type Finalize = (part: string, target: string, mime: string) => Promise<{
 interface Entry extends LibraryItem { state: 'writing' | 'ready' }
 interface Open { stream: fs.WriteStream | null; handle: FileHandle | null; bytes: number; queue: Promise<void>; error: Error | null }
 
+// eslint-disable-next-line no-control-regex -- control characters are exactly what a file name must not have
 const safeName = (v: string) => v.normalize('NFC').replace(/[<>:"/\\|?*\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').replace(/[. ]+$/, '').trim().slice(0, 100) || 'WaveRoom';
 const extFor = (mime: string) => (/mp4/.test(mime) ? '.mp4' : '.webm');
 const pad = (n: number) => String(n).padStart(2, '0');
