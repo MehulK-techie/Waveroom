@@ -18,12 +18,12 @@
     "firewall:win": "powershell -ExecutionPolicy Bypass -File scripts/setup-firewall.ps1"
   },
   "dependencies": {
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "express": "4.21.2",
     "qrcode": "1.5.4",
     "selfsigned": "2.4.1",
-    "ws": "8.18.0",
-    "@tauri-apps/plugin-process": "^2.4.0",
-    "@tauri-apps/plugin-updater": "^2.14.1"
+    "ws": "8.18.0"
   },
   "engines": {
     "node": ">=18.0.0"
@@ -31,7 +31,19 @@
   "author": "Mehul Kumar",
   "license": "MIT",
   "devDependencies": {
+    "@fontsource-variable/geist": "^6.0.0",
     "@tauri-apps/cli": "^2.13.1",
-    "esbuild": "^0.28.2"
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.20.8",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "electron-log": "^5.4.4",
+    "electron-updater": "^6.8.11",
+    "esbuild": "^0.28.2",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.1",
+    "mediabunny": "^1.66.8",
+    "typescript": "5.9",
+    "typescript-eslint": "^8.77.0"
   }
 }
