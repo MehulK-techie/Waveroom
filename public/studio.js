@@ -49,6 +49,11 @@ const setting = async (patch) => { app = await desktop.invoke('settings:set', pa
 const shortcuts = () => app?.settings.shortcuts || DEFAULT_SHORTCUTS;
 
 // -------------------- Lounge --------------------
+const initials = (name) => name.trim().split(/\s+/).filter(Boolean).slice(0, 2).map((w) => [...w][0]).join('').toUpperCase() || '?';
+const showInitials = () => { $('nameAvatar').textContent = initials($('nameInput').value); };
+$('nameInput').addEventListener('input', showInitials);
+on('view', showInitials);
+showInitials();
 $('vaultBtn').onclick = $('vaultAllBtn').onclick = () => openVault();
 $('settingsBtn').onclick = $('roomSettingsBtn').onclick = () => openSettings('audio');
 
@@ -60,14 +65,47 @@ function mediaCard(item, compact = false) {
   const card = h('article', { class: 'media-card' }, thumb, h('div', { class: 'media-text' }, h('strong', { title: item.title }, item.title), h('small', {}, `${when} · ${sizeText(item.size)}`)));
   if (!compact) {
     card.append(h('div', { class: 'media-actions' },
-      btn('Trim', 'btn-secondary btn-xs', () => openPlayer(item, true)),
-      btn('Rename', 'btn-ghost btn-xs', () => renameDialog(item)),
-      desktop ? btn('Show in folder', 'btn-ghost btn-xs', () => desktop.invoke('library:reveal', item.id)) : btn('Download', 'btn-ghost btn-xs', () => download(item)),
-      inRoom() ? btn('Share to room', 'btn-ghost btn-xs', () => shareToRoom(item)) : null,
-      btn('Delete', 'btn-ghost btn-xs danger', () => deleteDialog(item))
+      btn('Trim', 'btn-secondary btn-sm media-trim', () => openPlayer(item, true)),
+      overflowMenu(item.title, [
+        ['Rename', () => renameDialog(item)],
+        desktop ? ['Show in folder', () => desktop.invoke('library:reveal', item.id)] : ['Download', () => download(item)],
+        inRoom() ? ['Share to room', () => shareToRoom(item)] : null,
+        ['Delete', () => deleteDialog(item), 'danger']
+      ])
     ));
   }
   return card;
+}
+/** The ⋮ button and its menu. Closes on a choice, Escape, or a click anywhere else. */
+function overflowMenu(name, entries) {
+  const more = h('button', { class: 'icon-btn media-more', type: 'button', 'aria-label': `More actions for ${name}`, 'aria-haspopup': 'menu', 'aria-expanded': 'false', title: 'More' }, '⋮');
+  const menu = h('div', { class: 'card-menu hidden', role: 'menu' }, entries.filter(Boolean).map(([label, run, cls]) =>
+    h('button', { class: `menu-item ${cls || ''}`, type: 'button', role: 'menuitem', onclick: () => { close(); run(); } }, label)));
+  const box = h('div', { class: 'media-overflow' }, more, menu);
+  const outside = (e) => { if (!box.contains(e.target)) close(); };
+  function close() {
+    menu.classList.add('hidden');
+    more.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('pointerdown', outside, true);
+  }
+  more.onclick = () => {
+    if (!menu.classList.contains('hidden')) { close(); return; }
+    menu.classList.remove('hidden');
+    more.setAttribute('aria-expanded', 'true');
+    document.addEventListener('pointerdown', outside, true);
+    menu.querySelector('button').focus();
+  };
+  box.onkeydown = (e) => {
+    if (menu.classList.contains('hidden')) return;
+    const items = [...menu.children];
+    if (e.key === 'Escape') { close(); more.focus(); }
+    else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') items[(items.indexOf(document.activeElement) + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length].focus();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  };
+  box.addEventListener('focusout', (e) => { if (e.relatedTarget && !box.contains(e.relatedTarget)) close(); });
+  return box;
 }
 const download = async (item) => saveBlob(`${item.title}.${/mp4/.test(item.mime) ? 'mp4' : 'webm'}`, await mediaBlob(item));
 
@@ -149,6 +187,8 @@ function openPlayer(item, trimming = false) {
   const line = h('div', { class: `timeline${trimming ? ' trimming' : ''}` }, wave, range, head, left, right);
   const time = h('span', { class: 'player-time' }, '00:00');
   const play = btn('Play', 'btn-primary btn-sm', () => { if (video.paused) video.play(); else video.pause(); });
+  const mute = btn('Mute', 'btn-secondary btn-sm player-mute', () => { video.muted = !video.muted; });
+  mute.setAttribute('aria-pressed', 'false');
   const save = btn('Save as new clip', 'btn-brand btn-sm', async () => {
     save.disabled = true;
     video.pause();
@@ -191,6 +231,7 @@ function openPlayer(item, trimming = false) {
   video.onloadedmetadata = () => { if (Number.isFinite(video.duration)) { if (to === length) to = video.duration; length = video.duration; } layout(); };
   video.onplay = () => { play.textContent = 'Pause'; if (!raf) follow(); };
   video.onpause = () => { play.textContent = 'Play'; };
+  video.onvolumechange = () => { mute.textContent = video.muted ? 'Unmute' : 'Mute'; mute.setAttribute('aria-pressed', String(video.muted)); };
   video.onseeked = layout;
   video.onclick = () => play.click();
   const timeAt = (e) => { const r = line.getBoundingClientRect(); return Math.max(0, Math.min(length, ((e.clientX - r.left) / r.width) * length)); };
@@ -216,11 +257,27 @@ function openPlayer(item, trimming = false) {
   const sync = () => { const t = line.classList.contains('trimming'); save.classList.toggle('hidden', !t); trimBtn.textContent = t ? 'Cancel trim' : 'Trim'; layout(); };
   const dlg = sheet({
     title: item.title, cls: 'player',
-    body: [video, line, h('div', { class: 'player-bar' }, play, time, h('span', { class: 'grow' }), inRoom() ? btn('Share to room', 'btn-ghost btn-sm', () => shareToRoom(item)) : null, trimBtn, save)],
+    body: [video, line, h('div', { class: 'player-bar' }, play, mute, time, h('span', { class: 'grow' }), inRoom() ? btn('Share to room', 'btn-ghost btn-sm', () => shareToRoom(item)) : null, trimBtn, save)],
     onClose: () => { cancelAnimationFrame(raf); video.pause(); video.removeAttribute('src'); video.load(); }
   });
+  play.title = 'Play or pause (Space)';
+  trimBtn.title = 'I sets the start, O sets the end';
+  dlg.addEventListener('keydown', (e) => {
+    const key = e.key.toLowerCase();
+    if (e.ctrlKey || e.metaKey || e.altKey || !['escape', ' ', 'i', 'o'].includes(key)) return;
+    e.stopPropagation(); // the room's shortcuts (hold Space to talk) must not fire underneath
+    if (key === 'escape') return; // the dialog closes itself
+    e.preventDefault();
+    if (e.repeat) return;
+    if (key === ' ') { play.click(); return; }
+    const at = video.currentTime;
+    if (!line.classList.contains('trimming')) { line.classList.add('trimming'); sync(); }
+    move(key === 'i' ? left : right, at);
+  });
+  dlg.addEventListener('keyup', (e) => { if (e.key === ' ') { e.preventDefault(); e.stopPropagation(); } });
   drawWave();
   sync();
+  play.focus();
   peaksOf(item, 220).then((p) => { peaks = p; if (dlg.open) drawWave(); }).catch(() => {});
 }
 
@@ -410,6 +467,10 @@ const SETTINGS = {
     const music = h('input', { type: 'range', min: '0', max: '200', step: '5', value: String(Math.round(state.volume * 100)), 'aria-label': 'Movie and music volume' });
     music.oninput = () => { $('mixVolume').value = music.value; $('mixVolume').dispatchEvent(new Event('input')); };
     setTimeout(populateDeviceSelects);
+    // Linux shares the sound of the whole computer, this app included.
+    const echoTip = desktop && platform === 'linux'
+      ? h('p', { class: 'sheet-text set-tip' }, 'Sharing system sound on Linux includes WaveRoom itself, so friends may hear their own voices. Use headphones, ask them to mute, or play the file or link in sync instead.')
+      : null;
     return [
       row('Microphone', '', deviceSelect('audioinput')),
       h('div', { class: 'set-row' }, h('div', { class: 'mic-meter wide' }, fill), test),
@@ -417,7 +478,8 @@ const SETTINGS = {
       h('div', { class: 'set-row' }, h('span', {}, h('small', {}, 'Plays a short chime')), btn('Test speaker', 'btn-secondary btn-sm', () => $('lobbyTestSpeakerBtn').click())),
       row('Movie and music volume', 'Voices have their own sliders in People', music),
       row('Dip the music when someone talks', 'In Music Jam', toggle(prefs.duck, (v) => { $('duckToggle').checked = v; savePrefs({ duck: v }); })),
-      desktop && platform === 'darwin' ? h('div', { class: 'set-row' }, h('span', {}, h('strong', {}, 'macOS permissions')), btn('Check', 'btn-secondary btn-sm', permissionSheet)) : null
+      desktop && platform === 'darwin' ? h('div', { class: 'set-row' }, h('span', {}, h('strong', {}, 'macOS permissions')), btn('Check', 'btn-secondary btn-sm', permissionSheet)) : null,
+      echoTip
     ];
   }],
   recording: ['Recording', () => [
@@ -481,13 +543,25 @@ const SETTINGS = {
       update.notes ? h('div', { class: 'release-notes' }, h('strong', {}, 'What’s new'), h('p', {}, update.notes)) : null,
       h('div', { class: 'sheet-actions left' },
         s === 'available' ? btn('Download update', 'btn-brand btn-sm', () => desktop.invoke('update:download')) : null,
-        s === 'ready' ? Object.assign(btn('Restart to update', 'btn-brand btn-sm', async () => { const r = await desktop.invoke('update:install'); if (!r.ok) showToast(r.reason); }), { disabled: busy }) : null,
+        s === 'ready' ? btn('Restart to update', 'btn-brand btn-sm', restartToUpdate) : null,
         desktop && ['idle', 'current', 'error'].includes(s) ? btn('Check now', 'btn-secondary btn-sm', () => desktop.invoke('update:check')) : null,
         btn('All releases', 'btn-ghost btn-sm', () => (desktop ? desktop.invoke('app:openExternal', RELEASES) : window.open(RELEASES, '_blank', 'noopener')))),
-      s === 'ready' && busy ? h('p', { class: 'sheet-text' }, 'Leave the room first. WaveRoom never restarts during a call or a recording.') : null
+      s === 'ready' && busy ? h('p', { class: 'sheet-text' }, 'You are in a room or recording. WaveRoom asks before it restarts.') : null
     ];
   }]
 };
+async function installUpdate(confirmed) {
+  const r = await desktop.invoke('update:install', confirmed);
+  if (!r.ok) showToast(r.reason);
+}
+function restartToUpdate() {
+  if (!inRoom() && !recording()) { installUpdate(false); return; }
+  const dlg = sheet({
+    title: 'Restart to update?', cls: 'small confirm-update',
+    body: [h('p', { class: 'sheet-text' }, `${recording() ? 'You are recording. The recording is saved first, then WaveRoom restarts.' : 'You are in a call. Restarting leaves the room.'} If you are hosting, the room ends for everyone.`),
+      h('div', { class: 'sheet-actions' }, btn('Not now', 'btn-ghost btn-sm', () => dlg.close()), btn('Restart anyway', 'btn-danger btn-sm', () => { dlg.close(); installUpdate(true); }))]
+  });
+}
 const RELEASES = 'https://github.com/MehulK-techie/Waveroom/releases';
 async function restart() { if (inRoom()) { showToast('Leave the room first'); return; } if (!(await desktop.invoke('app:relaunch'))) showToast('Finish the recording first'); }
 

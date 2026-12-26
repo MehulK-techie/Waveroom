@@ -91,7 +91,8 @@ export interface Invokes {
   'update:state': [[], UpdateState];
   'update:check': [[], UpdateState];
   'update:download': [[], UpdateState];
-  'update:install': [[], { ok: boolean; reason: string }];
+  /** `confirmed`: the person agreed to restart in the middle of a call or recording. */
+  'update:install': [[confirmed?: boolean], { ok: boolean; reason: string }];
 }
 /** Page to main, no answer. */
 export interface Sends {

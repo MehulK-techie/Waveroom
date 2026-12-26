@@ -104,7 +104,7 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-[`release-desktop.yml`](.github/workflows/release-desktop.yml) takes the version from the tag, builds on Linux, Windows and macOS, and publishes one GitHub Release with every installer, the `latest*.yml` files and the blockmaps. Installed apps check that release at launch and in **Settings › Updates**. They never restart during a call or a recording. A tag such as `v1.1.0-beta.1` becomes a pre-release.
+[`release-desktop.yml`](.github/workflows/release-desktop.yml) takes the version from the tag, builds on Linux, Windows and macOS, and publishes one GitHub Release with every installer, the `latest*.yml` files and the blockmaps. Installed apps check that release at launch and in **Settings › Updates**. They never restart on their own during a call or a recording, and **Restart to update** asks first if one is running. A tag such as `v1.1.0-beta.1` becomes a pre-release.
 
 To test updates, install `v1.0.0`, push `v1.0.1`, wait for the workflow, then press **Check now**.
 
