@@ -41,7 +41,24 @@ export function enhanceAudioSDP(sdp, bitrateBps = 510000) {
   return out.join('\r\n');
 }
 
-export async function tuneVideoSender(pc, { maxBitrateMbps = 12, contentHint = 'detail', maxFramerate = 0, audioBitrateKbps = 0 } = {}) {
+/** Chromium reads this hint from the answer. Congestion control still lowers the rate right away on a slow line. */
+export function withStartBitrate(sdp, kbps) {
+  const video = new Set();
+  for (const m of sdp.matchAll(/^a=rtpmap:(\d+) (H264|VP8|VP9|AV1)\/90000/gim)) video.add(m[1]);
+  const seen = new Set();
+  const lines = sdp.split('\r\n').map((line) => {
+    const m = /^a=fmtp:(\d+) /.exec(line);
+    if (!m || !video.has(m[1])) return line;
+    seen.add(m[1]);
+    return `${line};x-google-start-bitrate=${kbps}`;
+  });
+  return lines.flatMap((line) => {
+    const m = /^a=rtpmap:(\d+) /.exec(line);
+    return m && video.has(m[1]) && !seen.has(m[1]) ? [line, `a=fmtp:${m[1]} x-google-start-bitrate=${kbps}`] : [line];
+  }).join('\r\n');
+}
+
+export async function tuneVideoSender(pc, { maxBitrateMbps = 12, contentHint = 'detail', maxFramerate = 0, scaleDown = 1, audioBitrateKbps = 0 } = {}) {
   for (const sender of pc.getSenders()) {
     if (sender.track && sender.track.kind === 'audio' && audioBitrateKbps) {
       try {
@@ -58,6 +75,9 @@ export async function tuneVideoSender(pc, { maxBitrateMbps = 12, contentHint = '
       const params = sender.getParameters();
       if (!params.encodings || !params.encodings.length) params.encodings = [{}];
       params.encodings[0].maxBitrate = Math.round(maxBitrateMbps * 1000 * 1000);
+      params.encodings[0].scaleResolutionDownBy = Math.max(1, scaleDown);
+      params.encodings[0].priority = 'high';
+      params.encodings[0].networkPriority = 'high';
       if (maxFramerate) params.encodings[0].maxFramerate = maxFramerate;
       params.degradationPreference = contentHint === 'motion' ? 'maintain-framerate' : 'maintain-resolution';
       await sender.setParameters(params);

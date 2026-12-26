@@ -27,7 +27,7 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
           this.extraDelayFrames = Math.max(0, Math.floor(sampleRate * (data.extraDelayMs / 1000)));
         }
         if (typeof data.gain === 'number') {
-          this.targetGain = Math.max(0, Math.min(1.5, data.gain));
+          this.targetGain = Math.max(0, Math.min(2, data.gain));
         }
         if (data.flush) {
           this.readPos = this.writePos;

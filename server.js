@@ -24,7 +24,6 @@ const http = require('http');
 const https = require('https');
 const os = require('os');
 const crypto = require('crypto');
-const { execSync } = require('child_process');
 const express = require('express');
 const { WebSocketServer, WebSocket } = require('ws');
 const QRCode = require('qrcode');
@@ -277,7 +276,7 @@ app.get('/api/server-info', async (req, res) => {
     : `https://${validIp}:${HTTPS_PORT}${roomCode ? `/?room=${roomCode}` : ''}`;
   const lanHttpUrl = `http://${validIp}:${HTTP_PORT}${roomCode ? `/?room=${roomCode}` : ''}`;
 
-  let qrDataUrl = '';
+  let qrDataUrl;
   try {
     qrDataUrl = await QRCode.toDataURL(lanHttpsUrl, {
       margin: 1,
