@@ -42,7 +42,8 @@ const CERTS_DIR = path.join(DATA_DIR, 'certs');
 const tunnel = require('./tunnel');
 const { getIceConfig, issueRoomToken, verifyRoomToken } = require('./ice');
 const APP_VERSION = (() => {
-  try { return require('./package.json').version; } catch { return process.env.WAVEROOM_VERSION || 'dev'; }
+  if (process.env.WAVEROOM_VERSION) return process.env.WAVEROOM_VERSION; // the desktop app's version comes from its release tag
+  try { return require('./package.json').version; } catch { return 'dev'; }
 })();
 const KEY_PATH = path.join(CERTS_DIR, 'key.pem');
 const CERT_PATH = path.join(CERTS_DIR, 'cert.pem');

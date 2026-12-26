@@ -173,7 +173,7 @@ function drawVisualizer() {
   ctx.fillStyle = 'rgba(242, 169, 59, 0.34)';
   for (let i = 0; i < bars; i++) {
     const v = freqData[Math.floor(Math.abs(i - bars / 2) * 1.6)] / 255; // mirrored, bass in the middle
-    const barH = Math.max(2, v * h * 0.3);
+    const barH = Math.max(2, v * h * 0.18);
     ctx.fillRect(i * step + step * 0.25, h - barH, step * 0.5, barH);
   }
   visual.raf = requestAnimationFrame(drawVisualizer);
@@ -1215,7 +1215,11 @@ function applyQueueSync(playback) {
   }
   emit('playback', playback);
 }
-// Lets the visualizer hear a music file that plays in this window. An element can be tapped only once.
+// Lets the visualizer hear a music file that plays in this window. The captured stream swaps its own tracks when the
+// next song loads, sometimes a moment after 'playing', so follow it instead of reading it once. Chromium sends an
+// element's sound only to its newest captured stream, so the visualizer and the recorder share this one.
+let elementStream = null;
+const playerStream = () => (elementStream ||= $('cloudMediaPlayer').captureStream?.() || null);
 let elementTap = null;
 function watchElementAudio(el) {
   try {
@@ -1227,7 +1231,10 @@ function watchElementAudio(el) {
       elementTap = { ctx, analyser, source: null, track: '' };
     }
     const tap = () => {
-      const track = el.captureStream?.().getAudioTracks()[0];
+      if (!elementTap) return;
+      const stream = playerStream();
+      stream?.addEventListener('addtrack', tap);
+      const track = stream?.getAudioTracks().filter((t) => t.readyState === 'live').pop();
       if (!track || track.id === elementTap.track) return;
       elementTap.source?.disconnect();
       elementTap.source = elementTap.ctx.createMediaStreamSource(new MediaStream([track]));
@@ -4022,7 +4029,7 @@ installBtns.forEach((btn) => {
 
 export {
   $, state, prefs, savePrefs, desktop, platform, on, emit, wsSend, showToast, api, server, net, visual, isMod, canControl, sync,
-  btn, saveBlob, fileStamp, drawRecordingFrame, pickRecorderMime, personVolume, mediaGain, liveAnalyser, wakeVisualizer, exitTasks,
+  btn, saveBlob, fileStamp, drawRecordingFrame, pickRecorderMime, personVolume, mediaGain, liveAnalyser, playerStream, wakeVisualizer, exitTasks,
   showView, openInvite, openLobby, openDrawer, closeDrawer, closePopovers, drawerOpen, toggleMeetMedia, startScreenShare, queueLocalFile, placeFixed, clock, applySpeaker, copyInvite,
   loadIceConfig, samplePaths, repairAll, scheduleProfile, populateDeviceSelects, shortcutLabel, inviteUrl, serverOrigin, checkForUpdates
 };

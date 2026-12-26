@@ -2,7 +2,7 @@
 // Full recordings go through MediaRecorder to disk every two seconds. Instant clips keep the last seconds as encoded
 // packets in a bounded ring buffer, so saving a clip never has to re-encode anything.
 import {
-  $, state, prefs, savePrefs, desktop, on, emit, wsSend, showToast, drawRecordingFrame, personVolume, mediaGain, isMod, exitTasks, fileStamp, liveAnalyser, server
+  $, state, prefs, savePrefs, desktop, on, emit, wsSend, showToast, drawRecordingFrame, personVolume, mediaGain, isMod, exitTasks, fileStamp, liveAnalyser, playerStream, server
 } from '/app.js';
 import { ClipBuffer } from '/lib/clip-buffer.js';
 import { openWriter } from '/library.js';
@@ -126,12 +126,12 @@ function thumbnail(canvas) {
 
 // -------------------- Audio mix --------------------
 // Same loudness you hear: muted people are silent, each person keeps their own slider, and the movie keeps its own.
-const mix = { ctx: null, dest: null, users: 0, timer: 0, nodes: new Map(), pcmTap: null, elementStream: null, elementSrc: '' };
+const mix = { ctx: null, dest: null, users: 0, timer: 0, nodes: new Map(), pcmTap: null };
 
 function wantedAudio() {
   const want = new Map(); // key -> { track, gain }
   const add = (key, stream, gain) => {
-    const track = stream?.getAudioTracks().find((t) => t.readyState === 'live');
+    const track = stream?.getAudioTracks().filter((t) => t.readyState === 'live').pop();
     if (track) want.set(key, { track, gain });
   };
   add('me', state.localCallStream, state.micOn ? 1 : 0);
@@ -142,11 +142,8 @@ function wantedAudio() {
   else if (state.pcmActive) add('stage', pcmStream(), 1); // the player node already applied the volume
   else add('stage', $('remoteVideo').srcObject, mediaGain());
   const cm = $('cloudMediaPlayer');
-  if (state.streamMode === 'cloud-media' && cm.captureStream && !needsSelfView()) {
-    if (mix.elementSrc !== cm.src && cm.readyState >= 2) {
-      try { mix.elementStream = cm.captureStream(); mix.elementSrc = cm.src; } catch { mix.elementStream = null; }
-    }
-    add('file', mix.elementStream, mediaGain());
+  if (state.streamMode === 'cloud-media' && cm.readyState >= 2 && !needsSelfView()) {
+    try { add('file', playerStream(), mediaGain()); } catch { /* not allowed to read this file */ }
   }
   return want;
 }
@@ -205,8 +202,6 @@ function closeMix() {
   for (const n of mix.nodes.values()) { n.source.disconnect(); n.gain.disconnect(); }
   mix.nodes.clear();
   if (mix.pcmTap) { try { state.playerNode?.disconnect(mix.pcmTap); } catch {} mix.pcmTap = null; }
-  mix.elementStream = null;
-  mix.elementSrc = '';
   mix.ctx.close().catch(() => {});
   mix.ctx = null;
 }
