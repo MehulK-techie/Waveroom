@@ -26,19 +26,26 @@ Settings come from environment variables; see [`.env.example`](.env.example). Th
 ## Running the tests
 
 ```bash
-npm test
+npm test                 # unit tests and the server suites
+npm run test:electron    # desktop main process
+npm run lint && npm run typecheck
 ```
 
-This runs two suites against a real server:
+`npm test` starts with quick unit tests (`test/unit/`: sync, clip buffer, codecs, invites) and then runs these suites against a real server:
 
 - `test/resilience.js` (port `3997`): reconnects, the host grace period and the WebSocket heartbeat.
 - `test/host-controls.js` (port `3996`): host and co-host permissions, the waiting room and lock, mute / unmute rules, spotlight, hands, chat history, replies, reactions, polls, notes and `/health`.
 
 Every line should print `ok` and each run should end with `all passed`. Make sure nothing else is using those ports. `npm run test:bundle` runs the host-controls suite against the bundled desktop server in `build/server/`.
 
+- `test/standalone.js`: room modes, recording and clipping permissions, relay credentials and playback sync.
+- `test/tls.js`: the self-signed certificate.
+
 ## Working on the desktop app
 
-The desktop app lives in `src-tauri/` (Tauri v2). You need [Rust](https://rustup.rs/) and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS.
+The standalone app lives in `electron/`. `npm run app:dev` builds and opens it, and `npm run app:dir` packages it unpacked. See [STANDALONE.md](STANDALONE.md).
+
+The older Tauri app lives in `src-tauri/`. You need [Rust](https://rustup.rs/) and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS.
 
 ```bash
 npm run build          # bundle the server + client into build/server/
@@ -47,7 +54,7 @@ cd src-tauri && cargo check
 cd .. && npm run desktop:dev
 ```
 
-Pull requests run `npm test`, `npm run build`, `npm run test:bundle` and `cargo check` (warnings fail) in CI.
+Pull requests run lint, type checks, `npm test`, `npm run test:electron`, `npm run build`, `npm run test:bundle` and `cargo check` (warnings fail) in CI.
 
 If you change behaviour that a test covers, update the test in the same pull request. New features are much easier to review with a test next to them.
 
