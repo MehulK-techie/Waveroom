@@ -163,11 +163,11 @@ function drawVisualizer() {
   if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
   ctx.clearRect(0, 0, w, h);
   liveAnalyser().getByteFrequencyData(freqData);
-  // Bass energy jumping over its own average is a beat: the record pulses with it.
+  // Bass energy jumping over its own average is a beat: the glow behind the record pulses with it.
   const bass = (freqData[1] + freqData[2] + freqData[3]) / 765;
   const beat = Math.max(0, bass - visual.bass);
   visual.bass = visual.bass * 0.9 + bass * 0.1;
-  $('vinyl').style.transform = `scale(${(1 + Math.min(0.05, beat * 0.25)).toFixed(3)})`;
+  $('vinylGlow').style.opacity = Math.min(0.5, beat * 2.5).toFixed(2);
   const bars = 48;
   const step = w / bars;
   ctx.fillStyle = 'rgba(242, 169, 59, 0.34)';
@@ -176,6 +176,8 @@ function drawVisualizer() {
     const barH = Math.max(2, v * h * 0.18);
     ctx.fillRect(i * step + step * 0.25, h - barH, step * 0.5, barH);
   }
+  // Paused and faded out: nothing moves until the player starts again.
+  if (state.streamMode === 'cloud-media' && $('cloudMediaPlayer').paused && !freqData.some(Boolean)) return;
   visual.raf = requestAnimationFrame(drawVisualizer);
 }
 function wakeVisualizer() { if (!visual.raf && visualizerWanted()) visual.raf = requestAnimationFrame(drawVisualizer); }
@@ -724,8 +726,10 @@ async function activateGuestAudioAndEarbuds() {
 
 function updateMediaSessionMetadata(nowPlaying) {
   if (!nowPlaying) return;
-  $('nowPlayingTitle').textContent = nowPlaying.title || 'Audio stream active';
-  $('nowPlayingArtist').textContent = nowPlaying.artist || '48 kHz PCM';
+  const text = { title: nowPlaying.title || 'Audio stream active', artist: nowPlaying.artist || '48 kHz PCM' };
+  emit('now-playing', text);
+  $('nowPlayingTitle').textContent = text.title;
+  $('nowPlayingArtist').textContent = text.artist;
   $('remoteTrackLabel').textContent = nowPlaying.title || 'No active track';
   $('remoteArtistLabel').textContent = nowPlaying.artist || 'Earbud play/pause/skip active when permitted';
 
@@ -1250,6 +1254,24 @@ function watchElementAudio(el) {
 function reportPlayback(paused, positionSec) {
   if (state.suppressSyncEvents) return;
   if (canControl()) state.playback = { paused, positionSec, updatedAt: clock.now() };
+  wsSend({ type: 'queue-sync', paused, positionSec });
+}
+
+/** Where the synced player is, or null when there is nothing to seek in (a live stream, or not loaded yet). */
+function playerPosition() {
+  const cm = $('cloudMediaPlayer');
+  if (state.streamMode === 'cloud-media' && cm.readyState >= 1) return { current: cm.currentTime, duration: cm.duration };
+  if (state.streamMode === 'youtube' && state.ytReady && state.ytPlayer?.getDuration) return { current: state.ytPlayer.getCurrentTime(), duration: state.ytPlayer.getDuration() };
+  return null;
+}
+/** Moves the song for everyone. The room hears about it once, from here, not again from the player's own events. */
+function seekPlayer(positionSec) {
+  if (!canControl() || !playerPosition()) return;
+  const yt = state.streamMode === 'youtube';
+  const paused = state.playback ? Boolean(state.playback.paused) : !yt && $('cloudMediaPlayer').paused;
+  sync.snapAt = Date.now();
+  state.playback = { paused, positionSec, updatedAt: clock.now() };
+  quietly(() => { if (yt) state.ytPlayer.seekTo(positionSec, true); else $('cloudMediaPlayer').currentTime = positionSec; });
   wsSend({ type: 'queue-sync', paused, positionSec });
 }
 
@@ -4029,7 +4051,7 @@ installBtns.forEach((btn) => {
 
 export {
   $, state, prefs, savePrefs, desktop, platform, on, emit, wsSend, showToast, api, server, net, visual, isMod, canControl, sync,
-  btn, saveBlob, fileStamp, drawRecordingFrame, pickRecorderMime, personVolume, mediaGain, liveAnalyser, playerStream, wakeVisualizer, exitTasks,
+  btn, saveBlob, fileStamp, drawRecordingFrame, pickRecorderMime, personVolume, mediaGain, liveAnalyser, playerStream, playerPosition, seekPlayer, mediaSrc, motionOk, wakeVisualizer, exitTasks,
   showView, openInvite, openLobby, openDrawer, closeDrawer, closePopovers, drawerOpen, toggleMeetMedia, startScreenShare, queueLocalFile, placeFixed, clock, applySpeaker, copyInvite,
   loadIceConfig, samplePaths, repairAll, scheduleProfile, populateDeviceSelects, shortcutLabel, inviteUrl, serverOrigin, checkForUpdates
 };

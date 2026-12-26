@@ -5,6 +5,7 @@ import { ClipBuffer } from '../../public/lib/clip-buffer.js';
 import { classifyEncoder, parsePeerStats } from '../../public/lib/encoder-stats.js';
 import { keycaps, shortcutLabel, matchesShortcut, shortcutFromEvent, platformFrom } from '../../public/lib/keycaps.js';
 import { meshShare, orderCodecs, displayConstraints } from '../../public/lib/profiles.js';
+import { ARM_REST, DECK, FULL_SPEED, armAngle, armAngleFor, dragFraction, rampAt, ringFraction, seekTarget, speedRamp } from '../../public/lib/turntable.js';
 import { withStartBitrate } from '../../public/transport.js';
 import { parseInvite, deepLink } from '../../public/lib/invite.js';
 
@@ -214,4 +215,45 @@ test('start bitrate goes on every video codec and leaves audio and retransmissio
   assert.ok(out.includes('a=fmtp:97 apt=96'));
   assert.ok(out.includes('a=fmtp:102 packetization-mode=1;x-google-start-bitrate=3000'));
   assert.equal(out[out.indexOf('a=rtpmap:96 VP8/90000') + 1], 'a=fmtp:96 x-google-start-bitrate=3000');
+});
+
+// ---------- turntable ----------
+const close = (a, b, tolerance = 1e-3) => assert.ok(Math.abs(a - b) <= tolerance, `${a} is not close to ${b}`);
+test('the record speeds up, holds 33⅓ rpm and slows down without a jump', () => {
+  const up = speedRamp(10, 0, FULL_SPEED);
+  close(rampAt(up, 0).angle, 10);
+  close(rampAt(up, up.ms - 0.001).angle, rampAt(up, up.ms).angle);
+  close(rampAt(up, up.ms + 60000).angle - rampAt(up, up.ms).angle, 33.3333 * 360, 0.1);
+  const mid = rampAt(up, up.ms / 2); // paused while still speeding up
+  const down = speedRamp(mid.angle, mid.speed, 0);
+  close(rampAt(down, 0).angle, mid.angle);
+  close(rampAt(down, 0).speed, mid.speed);
+  assert.ok(down.ms < speedRamp(0, FULL_SPEED, 0).ms);
+  assert.equal(rampAt(down, down.ms + 5000).speed, 0);
+  close(rampAt(down, down.ms + 5000).angle, mid.angle + down.sweep);
+  assert.equal(speedRamp(0, 0, FULL_SPEED).easing, 'cubic-bezier(0.33333, 0.00000, 0.66667, 0.33333)');
+  assert.equal(speedRamp(0, FULL_SPEED, 0).easing, 'cubic-bezier(0.33333, 0.66667, 0.66667, 1.00000)');
+});
+test('the needle starts on the outer groove, moves inward and rests off the record', () => {
+  const radius = (deg) => {
+    const a = deg * Math.PI / 180;
+    return Math.hypot(DECK.pivotX - DECK.arm * Math.sin(a) - DECK.cx, DECK.pivotY + DECK.arm * Math.cos(a) - DECK.cy);
+  };
+  close(radius(armAngleFor(30)), 30);
+  close(radius(armAngle(0)), 46.5);
+  close(radius(armAngle(1)), 21);
+  assert.ok(armAngle(0.5) > armAngle(0.4));
+  assert.ok(radius(ARM_REST) > DECK.disc + 3);
+  assert.equal(armAngle(NaN), armAngle(0));
+});
+test('the ring runs clockwise from the top and does not wrap while dragging', () => {
+  close(ringFraction(0, -5), 0);
+  close(ringFraction(5, 0), 0.25);
+  close(ringFraction(-5, 0), 0.75);
+  assert.equal(dragFraction(0.97, 0.02), 1);
+  assert.equal(dragFraction(0.03, 0.98), 0);
+  assert.equal(dragFraction(0.4, 0.6), 0.6);
+  assert.equal(seekTarget(1, 200), 199);
+  assert.equal(seekTarget(0.5, 200), 100);
+  assert.equal(seekTarget(1, 0.5), 0);
 });

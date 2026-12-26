@@ -7,6 +7,7 @@ import {
 } from '/app.js';
 import { listMedia, onLibraryChange, removeMedia, renameMedia, mediaBlob, trimMedia } from '/library.js';
 import { clipState, clipsSupported, pauseRecording, recording, saveClip, setClipBuffer, setClipWindow, toggleRecording } from '/recorder.js';
+import { refresh as turntable } from '/turntable.js';
 import { CLIP_WINDOWS } from '/lib/clip-buffer.js';
 import { DEFAULT_SHORTCUTS, matchesShortcut, shortcutFromEvent } from '/lib/keycaps.js';
 import { parseInvite } from '/lib/invite.js';
@@ -306,8 +307,6 @@ for (const ev of ['pointermove', 'pointerdown', 'keydown', 'focusin']) window.ad
 
 function syncStage() {
   room.classList.toggle('on-air', onStage());
-  const cm = $('cloudMediaPlayer');
-  $('audioOnlyStage').classList.toggle('playing', state.streamMode === 'audio' || (state.streamMode === 'cloud-media' && !cm.paused));
   $('syncFileLabel').classList.toggle('hidden', !isMod() && !state.room.allowGuestQueue);
   if (state.streamMode === 'idle') {
     const [title, text] = {
@@ -325,7 +324,7 @@ on('room-state', () => {
   reportActivity();
   if (onStage() !== wasOnStage) { wasOnStage = onStage(); wakeDock(); }
 });
-for (const ev of ['play', 'pause', 'ended']) $('cloudMediaPlayer').addEventListener(ev, syncStage);
+$('cloudMediaPlayer').addEventListener('play', wakeVisualizer);
 $('syncFileInput').onchange = (e) => { const f = e.target.files?.[0]; e.target.value = ''; closePopovers(); if (f) queueLocalFile(f); };
 $('shareQualitySelect').value = prefs.shareQuality;
 $('shareQualitySelect').onchange = (e) => { savePrefs({ shareQuality: e.target.value }); scheduleProfile(); };
@@ -513,7 +512,7 @@ async function openSettings(tab) {
   renderSettings(tab);
 }
 
-const applyMotion = () => { document.body.classList.toggle('reduced-motion', prefs.reducedMotion); wakeVisualizer(); };
+const applyMotion = () => { document.body.classList.toggle('reduced-motion', prefs.reducedMotion); wakeVisualizer(); turntable(); };
 on('prefs', applyMotion);
 applyMotion();
 
@@ -577,10 +576,10 @@ const commands = {
   clip: () => { if (inRoom()) saveClip(); },
   record: () => { if (inRoom()) toggleRecording(); },
   leave: () => { if (inRoom()) $('leaveBtn').click(); },
-  hidden: () => { visual.hidden = true; document.body.classList.add('app-hidden'); },
-  visible: () => { visual.hidden = false; document.body.classList.remove('app-hidden'); wakeVisualizer(); },
-  suspend: () => { visual.hidden = true; },
-  resume: () => { visual.hidden = false; wakeVisualizer(); clock.reset(); loadIceConfig().then(() => setTimeout(repairAll, 1000)); }
+  hidden: () => { visual.hidden = true; document.body.classList.add('app-hidden'); turntable(); },
+  visible: () => { visual.hidden = false; document.body.classList.remove('app-hidden'); wakeVisualizer(); turntable(); },
+  suspend: () => { visual.hidden = true; turntable(); },
+  resume: () => { visual.hidden = false; wakeVisualizer(); turntable(); clock.reset(); loadIceConfig().then(() => setTimeout(repairAll, 1000)); }
 };
 window.addEventListener('keydown', (e) => {
   if (!inRoom() || e.repeat) return;

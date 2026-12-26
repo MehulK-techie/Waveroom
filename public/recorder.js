@@ -85,7 +85,7 @@ function paint(ctx, w, h) {
     }
     return;
   }
-  if (!$('audioOnlyStage').classList.contains('hidden')) drawDeck(ctx, w, h);
+  if (state.streamMode !== 'idle' && !$('audioOnlyStage').classList.contains('hidden')) drawDeck(ctx, w, h);
   else drawRecordingFrame(ctx, w, h);
 }
 
