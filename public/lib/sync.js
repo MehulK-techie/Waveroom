@@ -10,7 +10,7 @@ export const YOUTUBE_TUNING = { settleMs: 250, nudgeMs: Infinity, snapMs: 1000, 
 export function expectedPosition(playback, serverNowMs, durationSec = Infinity) {
   if (!playback) return 0;
   const base = Number(playback.positionSec) || 0;
-  const pos = playback.paused ? base : base + Math.max(0, serverNowMs - (Number(playback.updatedAt) || serverNowMs)) / 1000;
+  const pos = playback.paused ? base : base + Math.max(0, serverNowMs - (playback.updatedAt ?? serverNowMs)) / 1000;
   return Math.max(0, Math.min(Number.isFinite(durationSec) ? durationSec : Infinity, pos));
 }
 

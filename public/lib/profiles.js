@@ -44,7 +44,7 @@ export function meshShare({ viewers, remoteViewers = 0, remote = false, ceilingM
   const n = Math.max(1, viewers);
   const budget = remote ? REMOTE_UPLOAD_MBPS / Math.max(1, remoteViewers) : LAN_UPLOAD_MBPS / n;
   const cap = remote ? Math.min(5, ceilingMbps) : ceilingMbps;
-  const mbps = Math.max(1, Math.min(cap, Math.round(budget * 2) / 2));
+  const mbps = Math.max(1, Math.min(cap, Math.floor(budget * 2) / 2));
   const strained = remote ? remoteViewers > MESH_COMFORT : n > MESH_COMFORT * 2;
   const heavy = remote ? remoteViewers > 6 : n > 10;
   return {
