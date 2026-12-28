@@ -65,7 +65,7 @@
 
       <div class="lounge-intro">
         <h1>Start something together</h1>
-        <label class="name-field"><span>You're</span><input id="nameInput" class="input input-sm" type="text" placeholder="Your name" maxlength="24" autocomplete="off" /></label>
+        <label class="name-field"><span>You're</span><i id="nameAvatar" class="name-avatar" aria-hidden="true"></i><input id="nameInput" class="input input-sm" type="text" placeholder="Your name" maxlength="24" autocomplete="off" /></label>
       </div>
 
       <section class="actions" aria-label="Start or join">
@@ -370,11 +370,38 @@
           </div>
 
           <div id="audioOnlyStage" class="deck hidden">
-            <div class="vinyl-wrap" aria-hidden="true"><div id="vinyl" class="vinyl"><div class="vinyl-disc"><span class="vinyl-label"></span></div></div></div>
+            <div id="turntable" class="turntable">
+              <div class="platter" aria-hidden="true">
+                <div id="vinylGlow" class="vinyl-glow"></div>
+                <div id="vinylDisc" class="vinyl-disc"><span id="vinylLabel" class="vinyl-label"></span></div>
+                <div class="vinyl-sheen"></div>
+                <span class="vinyl-spindle"></span>
+              </div>
+              <svg id="seekRing" class="seek-ring" viewBox="0 0 124 106" role="slider" tabindex="-1" aria-label="Song position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                <circle class="ring-track" cx="62" cy="53" r="52.2"/>
+                <circle id="ringValue" class="ring-value" cx="62" cy="53" r="52.2" pathLength="1" transform="rotate(-90 62 53)"/>
+                <g id="ringHandle"><circle class="ring-handle" cx="62" cy="0.8" r="1.7"/></g>
+                <circle class="ring-hit" cx="62" cy="53" r="52.2"/>
+              </svg>
+              <svg class="arm-base" viewBox="0 0 124 106" aria-hidden="true"><circle cx="117" cy="12" r="6.6"/><circle cx="117" cy="12" r="4.4"/></svg>
+              <svg id="tonearm" class="tonearm" viewBox="0 0 124 106" aria-hidden="true">
+                <defs><linearGradient id="armMetal" x1="0" x2="1" y1="0" y2="0"><stop offset="0" stop-color="#70778a"/><stop offset="0.45" stop-color="#b4bac8"/><stop offset="1" stop-color="#4d5362"/></linearGradient></defs>
+                <g class="arm-shadow"><rect x="116.1" y="12" width="1.8" height="53" rx="0.9"/><rect x="114.9" y="63" width="4.2" height="11" rx="1"/></g>
+                <g class="arm-body">
+                  <rect x="114.2" y="1.5" width="5.6" height="6.6" rx="1.2" fill="#2a2f3b" stroke="#454c5b" stroke-width="0.4"/>
+                  <rect x="116.1" y="6" width="1.8" height="59" rx="0.9" fill="url(#armMetal)"/>
+                  <rect x="114.9" y="63" width="4.2" height="11" rx="1" fill="#232833" stroke="#4d5362" stroke-width="0.4"/>
+                  <rect x="116.6" y="71" width="0.8" height="3.4" fill="#F2A93B"/>
+                  <circle cx="117" cy="12" r="2.6" fill="#3a404e" stroke="#596071" stroke-width="0.4"/>
+                </g>
+              </svg>
+              <span id="ringTime" class="ring-time" aria-hidden="true"></span>
+              <template id="plainLabel"><span class="label-face plain"><svg viewBox="0 0 60 60"><path d="M22 15v-3m4 6v-9m4 12v-15m4 12v-9m4 6v-3"/><text x="30" y="47">WAVEROOM</text></svg></span></template>
+            </div>
             <div class="deck-text">
               <div class="audio-badge"><span class="status-dot"></span><span id="audioStageSpec">48 kHz · 16-bit PCM</span></div>
-              <h2 id="nowPlayingTitle">Audio stream active</h2>
-              <p id="nowPlayingArtist">Connected over local network</p>
+              <div class="swap"><h2 id="nowPlayingTitle">Audio stream active</h2></div>
+              <div class="swap"><p id="nowPlayingArtist">Connected over local network</p></div>
             </div>
           </div>
 
@@ -703,7 +730,7 @@
             </div>
             <label id="hostPermissionsBox" class="control-chip hidden" style="width:100%;justify-content:space-between;cursor:pointer;margin-top:8px;">
               <span>Allow everyone headset controls</span>
-              <input id="allowAllDjCheck" type="checkbox" />
+              <input id="allowAllDjCheck" type="checkbox" class="switch" />
             </label>
           </div>
           <form id="queueForm" class="queue-add-box">

@@ -163,19 +163,23 @@ function drawVisualizer() {
   if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
   ctx.clearRect(0, 0, w, h);
   liveAnalyser().getByteFrequencyData(freqData);
-  // Bass energy jumping over its own average is a beat: the record pulses with it.
+  // Bass energy jumping over its own average is a beat: the glow behind the record pulses with it.
   const bass = (freqData[1] + freqData[2] + freqData[3]) / 765;
   const beat = Math.max(0, bass - visual.bass);
   visual.bass = visual.bass * 0.9 + bass * 0.1;
-  $('vinyl').style.transform = `scale(${(1 + Math.min(0.05, beat * 0.25)).toFixed(3)})`;
+  $('vinylGlow').style.opacity = Math.min(0.5, beat * 2.5).toFixed(2);
   const bars = 48;
   const step = w / bars;
   ctx.fillStyle = 'rgba(242, 169, 59, 0.34)';
   for (let i = 0; i < bars; i++) {
     const v = freqData[Math.floor(Math.abs(i - bars / 2) * 1.6)] / 255; // mirrored, bass in the middle
     const barH = Math.max(2, v * h * 0.18);
-    ctx.fillRect(i * step + step * 0.25, h - barH, step * 0.5, barH);
+    ctx.beginPath();
+    ctx.roundRect(i * step + step * 0.25, h - barH, step * 0.5, barH, [Math.min(step * 0.25, barH), Math.min(step * 0.25, barH), 0, 0]);
+    ctx.fill();
   }
+  // Paused and faded out: nothing moves until the player starts again.
+  if (state.streamMode === 'cloud-media' && $('cloudMediaPlayer').paused && !freqData.some(Boolean)) return;
   visual.raf = requestAnimationFrame(drawVisualizer);
 }
 function wakeVisualizer() { if (!visual.raf && visualizerWanted()) visual.raf = requestAnimationFrame(drawVisualizer); }
@@ -496,6 +500,7 @@ function renderHealth() {
   const tun = online
     ? `<span class="diag-tag blue">Online</span>`
     : `<span class="diag-tag">${net.tunnel.status === 'starting' ? 'Starting…' : 'LAN only'}</span>`;
+  const setupLink = (what) => `<a class="diag-help" href="${SETUP_GUIDE}" target="_blank" rel="noopener" title="How to set up the ${what}" aria-label="How to set up the ${what}">Set up</a>`;
   const audio = pr.pcm ? '48 kHz · 16-bit PCM' : `Opus stereo · ${pr.audioKbps} kbps`;
   const esc = (v) => String(v).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const p = net.path;
@@ -511,16 +516,20 @@ function renderHealth() {
     ['Packet loss', esc(p.lossPct != null ? `${p.lossPct} %` : '--')],
     ['Video now', esc(some && p.videoKbps ? `${kbps(p.videoKbps)}${p.height ? ` · ${p.height}p` : ''}${p.fps ? ` ${p.fps} fps` : ''}` : '--')],
     ['Audio now', esc(state.pcmActive ? '48 kHz PCM (lossless)' : some && p.audioKbps ? kbps(p.audioKbps) : '--')],
-    ['Encoder', `${encTag}${p.codec ? `<span>${esc(p.codec)}</span>` : ''}`],
+    // "OpenH264" already names the codec, so "H264" is not repeated after it.
+    ['Encoder', `${encTag}${p.codec && !enc?.name?.toLowerCase().includes(p.codec.toLowerCase()) ? `<span>${esc(p.codec)}</span>` : ''}`],
     ['Target', esc(`${fmtMbps(pr.mbps)} Mbps · ${pr.fps} fps · ${audio}`)],
     ['Profile', esc(pr.label)],
-    ['TURN relay', turn],
-    ['Public link', tun]
+    ['TURN relay', net.ice.relay || net.ice.available ? turn : turn + setupLink('relay')],
+    ['Public link', online ? tun : tun + setupLink('public link')]
   ];
   if (p.limitedBy) rows.splice(6, 0, ['Limited by', `<span class="diag-tag relay">${p.limitedBy === 'cpu' ? 'This computer (CPU)' : p.limitedBy === 'bandwidth' ? 'Upload speed' : esc(p.limitedBy)}</span>`]);
   if (net.primaryIp) rows.push(['LAN address', esc(net.primaryIp)]);
+  if ($('diagList').querySelector('a:hover, a:focus')) return; // don't replace a link while it is being clicked
   $('diagList').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
 }
+
+const SETUP_GUIDE = 'https://github.com/MehulK-techie/Waveroom/blob/main/STANDALONE.md#watching-together-from-different-networks';
 
 // -------------------- Connection Mode & LAN Room Discovery --------------------
 function setConnectMode(mode) {
@@ -724,8 +733,10 @@ async function activateGuestAudioAndEarbuds() {
 
 function updateMediaSessionMetadata(nowPlaying) {
   if (!nowPlaying) return;
-  $('nowPlayingTitle').textContent = nowPlaying.title || 'Audio stream active';
-  $('nowPlayingArtist').textContent = nowPlaying.artist || '48 kHz PCM';
+  const text = { title: nowPlaying.title || 'Audio stream active', artist: nowPlaying.artist || '48 kHz PCM' };
+  emit('now-playing', text);
+  $('nowPlayingTitle').textContent = text.title;
+  $('nowPlayingArtist').textContent = text.artist;
   $('remoteTrackLabel').textContent = nowPlaying.title || 'No active track';
   $('remoteArtistLabel').textContent = nowPlaying.artist || 'Earbud play/pause/skip active when permitted';
 
@@ -1250,6 +1261,24 @@ function watchElementAudio(el) {
 function reportPlayback(paused, positionSec) {
   if (state.suppressSyncEvents) return;
   if (canControl()) state.playback = { paused, positionSec, updatedAt: clock.now() };
+  wsSend({ type: 'queue-sync', paused, positionSec });
+}
+
+/** Where the synced player is, or null when there is nothing to seek in (a live stream, or not loaded yet). */
+function playerPosition() {
+  const cm = $('cloudMediaPlayer');
+  if (state.streamMode === 'cloud-media' && cm.readyState >= 1) return { current: cm.currentTime, duration: cm.duration };
+  if (state.streamMode === 'youtube' && state.ytReady && state.ytPlayer?.getDuration) return { current: state.ytPlayer.getCurrentTime(), duration: state.ytPlayer.getDuration() };
+  return null;
+}
+/** Moves the song for everyone. The room hears about it once, from here, not again from the player's own events. */
+function seekPlayer(positionSec) {
+  if (!canControl() || !playerPosition()) return;
+  const yt = state.streamMode === 'youtube';
+  const paused = state.playback ? Boolean(state.playback.paused) : !yt && $('cloudMediaPlayer').paused;
+  sync.snapAt = Date.now();
+  state.playback = { paused, positionSec, updatedAt: clock.now() };
+  quietly(() => { if (yt) state.ytPlayer.seekTo(positionSec, true); else $('cloudMediaPlayer').currentTime = positionSec; });
   wsSend({ type: 'queue-sync', paused, positionSec });
 }
 
@@ -3079,10 +3108,9 @@ function updateTile(p) {
   const mine = p.id === state.peerId;
   const stream = mine ? state.localCallStream : state.remoteCallStreams.get(p.id);
   const hasVideo = Boolean(p.camOn && stream && stream.getVideoTracks().some((tr) => tr.readyState === 'live'));
-  if (hasVideo && t.video.srcObject !== stream) {
-    t.video.srcObject = stream;
-    t.video.play().catch(() => {});
-  }
+  if (hasVideo && t.video.srcObject !== stream) t.video.srcObject = stream;
+  // A tile that left the page and came back is paused, which would show an empty box.
+  if (hasVideo && t.video.paused) t.video.play().catch(() => {});
   t.video.classList.toggle('hidden', !hasVideo);
   t.video.classList.toggle('mirror', mine);
   t.av.classList.toggle('hidden', hasVideo);
@@ -4029,7 +4057,7 @@ installBtns.forEach((btn) => {
 
 export {
   $, state, prefs, savePrefs, desktop, platform, on, emit, wsSend, showToast, api, server, net, visual, isMod, canControl, sync,
-  btn, saveBlob, fileStamp, drawRecordingFrame, pickRecorderMime, personVolume, mediaGain, liveAnalyser, playerStream, wakeVisualizer, exitTasks,
+  btn, saveBlob, fileStamp, drawRecordingFrame, pickRecorderMime, personVolume, mediaGain, liveAnalyser, playerStream, playerPosition, seekPlayer, mediaSrc, motionOk, wakeVisualizer, exitTasks,
   showView, openInvite, openLobby, openDrawer, closeDrawer, closePopovers, drawerOpen, toggleMeetMedia, startScreenShare, queueLocalFile, placeFixed, clock, applySpeaker, copyInvite,
   loadIceConfig, samplePaths, repairAll, scheduleProfile, populateDeviceSelects, shortcutLabel, inviteUrl, serverOrigin, checkForUpdates
 };

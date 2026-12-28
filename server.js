@@ -186,6 +186,7 @@ app.use((req, res, next) => {
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-File-Name, X-Sender-Name, Range');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges');
     if (req.method === 'OPTIONS') return res.sendStatus(204);
   }
   next();

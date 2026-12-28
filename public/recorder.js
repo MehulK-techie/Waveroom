@@ -63,7 +63,9 @@ function drawDeck(ctx, w, h) {
     const step = w / 48;
     for (let i = 0; i < 48; i++) {
       const bar = Math.max(4, (levels[Math.floor(Math.abs(i - 24) * 1.6)] / 255) * h * 0.4);
-      ctx.fillRect(i * step + step * 0.25, h - bar, step * 0.5, bar);
+      ctx.beginPath();
+      ctx.roundRect(i * step + step * 0.25, h - bar, step * 0.5, bar, [step * 0.25, step * 0.25, 0, 0]);
+      ctx.fill();
     }
   }
   drawText(ctx, $('nowPlayingTitle').textContent, w / 2, h * 0.42, `600 ${Math.round(h / 16)}px Geist, system-ui, sans-serif`, '#F1F2F5', w * 0.86);
@@ -85,7 +87,7 @@ function paint(ctx, w, h) {
     }
     return;
   }
-  if (!$('audioOnlyStage').classList.contains('hidden')) drawDeck(ctx, w, h);
+  if (state.streamMode !== 'idle' && !$('audioOnlyStage').classList.contains('hidden')) drawDeck(ctx, w, h);
   else drawRecordingFrame(ctx, w, h);
 }
 
