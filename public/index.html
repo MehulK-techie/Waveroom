@@ -65,7 +65,7 @@
 
       <div class="lounge-intro">
         <h1>Start something together</h1>
-        <label class="name-field"><span>You're</span><input id="nameInput" class="input input-sm" type="text" placeholder="Your name" maxlength="24" autocomplete="off" /></label>
+        <label class="name-field"><span>You're</span><i id="nameAvatar" class="name-avatar" aria-hidden="true"></i><input id="nameInput" class="input input-sm" type="text" placeholder="Your name" maxlength="24" autocomplete="off" /></label>
       </div>
 
       <section class="actions" aria-label="Start or join">
@@ -730,7 +730,7 @@
             </div>
             <label id="hostPermissionsBox" class="control-chip hidden" style="width:100%;justify-content:space-between;cursor:pointer;margin-top:8px;">
               <span>Allow everyone headset controls</span>
-              <input id="allowAllDjCheck" type="checkbox" />
+              <input id="allowAllDjCheck" type="checkbox" class="switch" />
             </label>
           </div>
           <form id="queueForm" class="queue-add-box">

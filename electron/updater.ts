@@ -46,10 +46,10 @@ export class Updater {
     await autoUpdater.downloadUpdate().catch(() => {});
     return this.state;
   }
-  install(beforeQuit: () => void): { ok: boolean; reason: string } {
+  install(beforeQuit: () => void, confirmed = false): { ok: boolean; reason: string } {
     if (this.state.status !== 'ready') return { ok: false, reason: 'No update has been downloaded yet.' };
     const reason = this.busy();
-    if (reason) return { ok: false, reason };
+    if (reason && !confirmed) return { ok: false, reason };
     beforeQuit();
     setImmediate(() => autoUpdater.quitAndInstall(false, true));
     return { ok: true, reason: '' };

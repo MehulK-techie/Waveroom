@@ -174,7 +174,9 @@ function drawVisualizer() {
   for (let i = 0; i < bars; i++) {
     const v = freqData[Math.floor(Math.abs(i - bars / 2) * 1.6)] / 255; // mirrored, bass in the middle
     const barH = Math.max(2, v * h * 0.18);
-    ctx.fillRect(i * step + step * 0.25, h - barH, step * 0.5, barH);
+    ctx.beginPath();
+    ctx.roundRect(i * step + step * 0.25, h - barH, step * 0.5, barH, [Math.min(step * 0.25, barH), Math.min(step * 0.25, barH), 0, 0]);
+    ctx.fill();
   }
   // Paused and faded out: nothing moves until the player starts again.
   if (state.streamMode === 'cloud-media' && $('cloudMediaPlayer').paused && !freqData.some(Boolean)) return;
@@ -498,6 +500,7 @@ function renderHealth() {
   const tun = online
     ? `<span class="diag-tag blue">Online</span>`
     : `<span class="diag-tag">${net.tunnel.status === 'starting' ? 'Starting…' : 'LAN only'}</span>`;
+  const setupLink = (what) => `<a class="diag-help" href="${SETUP_GUIDE}" target="_blank" rel="noopener" title="How to set up the ${what}" aria-label="How to set up the ${what}">Set up</a>`;
   const audio = pr.pcm ? '48 kHz · 16-bit PCM' : `Opus stereo · ${pr.audioKbps} kbps`;
   const esc = (v) => String(v).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const p = net.path;
@@ -513,16 +516,20 @@ function renderHealth() {
     ['Packet loss', esc(p.lossPct != null ? `${p.lossPct} %` : '--')],
     ['Video now', esc(some && p.videoKbps ? `${kbps(p.videoKbps)}${p.height ? ` · ${p.height}p` : ''}${p.fps ? ` ${p.fps} fps` : ''}` : '--')],
     ['Audio now', esc(state.pcmActive ? '48 kHz PCM (lossless)' : some && p.audioKbps ? kbps(p.audioKbps) : '--')],
-    ['Encoder', `${encTag}${p.codec ? `<span>${esc(p.codec)}</span>` : ''}`],
+    // "OpenH264" already names the codec, so "H264" is not repeated after it.
+    ['Encoder', `${encTag}${p.codec && !enc?.name?.toLowerCase().includes(p.codec.toLowerCase()) ? `<span>${esc(p.codec)}</span>` : ''}`],
     ['Target', esc(`${fmtMbps(pr.mbps)} Mbps · ${pr.fps} fps · ${audio}`)],
     ['Profile', esc(pr.label)],
-    ['TURN relay', turn],
-    ['Public link', tun]
+    ['TURN relay', net.ice.relay || net.ice.available ? turn : turn + setupLink('relay')],
+    ['Public link', online ? tun : tun + setupLink('public link')]
   ];
   if (p.limitedBy) rows.splice(6, 0, ['Limited by', `<span class="diag-tag relay">${p.limitedBy === 'cpu' ? 'This computer (CPU)' : p.limitedBy === 'bandwidth' ? 'Upload speed' : esc(p.limitedBy)}</span>`]);
   if (net.primaryIp) rows.push(['LAN address', esc(net.primaryIp)]);
+  if ($('diagList').querySelector('a:hover, a:focus')) return; // don't replace a link while it is being clicked
   $('diagList').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
 }
+
+const SETUP_GUIDE = 'https://github.com/MehulK-techie/Waveroom/blob/main/STANDALONE.md#watching-together-from-different-networks';
 
 // -------------------- Connection Mode & LAN Room Discovery --------------------
 function setConnectMode(mode) {
@@ -3101,10 +3108,9 @@ function updateTile(p) {
   const mine = p.id === state.peerId;
   const stream = mine ? state.localCallStream : state.remoteCallStreams.get(p.id);
   const hasVideo = Boolean(p.camOn && stream && stream.getVideoTracks().some((tr) => tr.readyState === 'live'));
-  if (hasVideo && t.video.srcObject !== stream) {
-    t.video.srcObject = stream;
-    t.video.play().catch(() => {});
-  }
+  if (hasVideo && t.video.srcObject !== stream) t.video.srcObject = stream;
+  // A tile that left the page and came back is paused, which would show an empty box.
+  if (hasVideo && t.video.paused) t.video.play().catch(() => {});
   t.video.classList.toggle('hidden', !hasVideo);
   t.video.classList.toggle('mirror', mine);
   t.av.classList.toggle('hidden', hasVideo);

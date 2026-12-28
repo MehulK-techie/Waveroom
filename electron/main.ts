@@ -259,7 +259,10 @@ function start() {
     'update:state': () => updater.state,
     'update:check': () => updater.check(),
     'update:download': () => updater.download(),
-    'update:install': () => updater.install(() => { quitting = true; })
+    'update:install': async (confirmed) => {
+      if (confirmed === true) await saveRecording();
+      return updater.install(() => { quitting = true; }, confirmed === true);
+    }
   };
   for (const channel of INVOKE_CHANNELS) {
     ipcMain.handle(channel, (event, ...args) => {
@@ -270,16 +273,20 @@ function start() {
   ipcMain.on('app:activity', (event, a: Activity) => { if (trustedSender(event)) setActivity(a); });
 
   // ---------------- quitting: let the page flush a running recording first ----------------
-  app.on('before-quit', (e) => {
-    if (quitting) return;
-    e.preventDefault();
-    quitting = true;
-    const flushed = new Promise<void>((resolve) => {
+  /** Asks the page to stop and write out a running recording, and closes any file still open. */
+  async function saveRecording() {
+    await new Promise<void>((resolve) => {
       if (!library.active || !push('app:flush', null)) { resolve(); return; }
       ipcMain.once('app:flushed', () => resolve());
       setTimeout(resolve, 5000);
     });
-    void flushed.then(() => library.finishAll()).catch((err) => log.error('[library] finish on quit', err)).finally(() => app.quit());
+    await library.finishAll().catch((err) => log.error('[library] finish on quit', err));
+  }
+  app.on('before-quit', (e) => {
+    if (quitting) return;
+    e.preventDefault();
+    quitting = true;
+    void saveRecording().finally(() => app.quit());
   });
   app.on('will-quit', () => { globalShortcut.unregisterAll(); wake.release(); server?.stop(); });
   app.on('window-all-closed', () => { if (platform !== 'darwin') app.quit(); });
